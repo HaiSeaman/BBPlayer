@@ -6,7 +6,7 @@
 ![JavaScript](https://img.shields.io/badge/JavaScript-ES6+-F7DF1E?style=for-the-badge&logo=javascript&logoColor=black)
 ![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?style=for-the-badge&logo=windows&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)
-![Version](https://img.shields.io/badge/Version-1.10.1-ff3b4e?style=for-the-badge)
+![Version](https://img.shields.io/badge/Version-1.10.2-ff3b4e?style=for-the-badge)
 
 **纯粹、轻量、高颜值的 Windows 无边框本地多媒体播放器**
 
@@ -36,6 +36,8 @@
 - **按住拖动窗口**：视频画面与标题栏均可拖拽（单击 = 播放/暂停，双击画面 = 全屏；双击标题栏 = 最大化/还原）。
 - **比例自动贴合**：窗口按视频分辨率锁定，消除黑边；手动拉伸即解除锁定。
 - **彩虹品牌视觉**：渐变播放三角应用图标（任务栏 / EXE / 全部文件关联）、恒定色带彩虹进度条、透明底彩虹渐变播放键。
+- **启动更轻**：启动期不预探测内置转换器、不提前初始化音频引擎，缓存清理与更新检查延后执行；首次播放/调音量时才建立音频管线并直接对齐存档音量。
+- **多窗口更稳**：设置按本窗口改动字段合并，不再互相覆盖；清空/删除历史带跨窗口回执，不会删了又被写回来；拖窗结束不再误触最大化/全屏。
 
 ### 🎬 播放控制
 - **多窗口播放**：任意视频可弹到独立窗口播放——播放列表悬停按钮、面板头部按钮、或运行中再次双击视频文件三种入口。
@@ -68,7 +70,7 @@
   所有按键始终留在面板内，不会被窗口边缘裁掉或错位。
 
 ### 🔄 自动更新
-- **启动时静默检查新版本**（约 3 秒后、后台进行）；**没有更新就完全不打扰**，断网/超时同样静默。
+- **启动时静默检查新版本**（约 8 秒后、后台进行）；**没有更新就完全不打扰**，断网/超时同样静默。
 - **有更新才弹窗**，由你决定「确定更新」还是「取消」；确定后自动下载安装包并启动安装程序，
   任务栏图标显示下载进度。
 - 安装版直接交给 Setup 覆盖安装；便携版把新版下载到软件所在文件夹并自动启动（旧文件可自行删除）。
@@ -135,7 +137,7 @@ npm start
 
 ```bash
 npm install        # 安装开发依赖（仅 electron + electron-builder）
-npm run verify     # 运行四套无界面自检（扩展名 25 项 / 转换层 36 项 / 渲染层 51 项 / 接线安全）
+npm run verify     # 运行四套无界面自检（扩展名 25 项 / 转换层 39 项 / 渲染层 58 项 / 接线安全）
 npm run build      # 产出安装版 + 便携版到 release-dist/
 ```
 

@@ -1,6 +1,6 @@
 {
   "name": "bb-player",
-  "version": "1.10.1",
+  "version": "1.10.2",
   "description": "BBPlayer",
   "main": "main.js",
   "author": "",
@@ -42,7 +42,8 @@
       "shared-subtitle-exts.js",
       "package.json",
       "build/**/*",
-      "!build/afterPack.js"
+      "!build/afterPack.js",
+      "!build/icon.ico"
     ],
     "extraResources": [
       {

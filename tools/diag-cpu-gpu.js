@@ -8,10 +8,11 @@
 //           全部结论走命令行输出，不弹窗、不打开浏览器、不截图。
 //
 // 用法（在项目根目录）：
-//   npx electron tools/diag-cpu-gpu.js                    # 用内置样本
+//   npx electron tools/diag-cpu-gpu.js                    # 用内置样本（隐藏窗口）
 //   npx electron tools/diag-cpu-gpu.js D:\影片\a.mp4      # 用指定视频
 //   npx electron tools/diag-cpu-gpu.js a.mp4 --seconds=20 # 采样 20 秒
 //   npx electron tools/diag-cpu-gpu.js a.mp4 --blur       # 额外测一次「有毛玻璃层」对比
+//   npx electron tools/diag-cpu-gpu.js a.mp4 --visible    # 显示窗口（测得真实 CPU/硬解判定）
 //
 // 说明：本脚本是开发期诊断工具，不进打包（package.json 的 files 是白名单，不含 tools/）。
 // ============================================================================
@@ -106,7 +107,6 @@ async function runOnce(samplePath, withBlur, label) {
       offscreen: false
     }
   });
-  win.webContents.setBackgroundThrottling(false);
 
   const url = pathToFileURL(samplePath).href;
   // 必须用 file:// 页面加载 file:// 视频：data: 页面属于另一个来源，加载本地视频会被拦（"no supported sources"）
@@ -170,7 +170,8 @@ async function runOnce(samplePath, withBlur, label) {
   console.log(`  解码帧：共 ${last.total} 帧，丢弃 ${last.dropped} 帧`);
 
   win.destroy();
-  return { totalCpu, advanced, agg };
+  try { fs.unlinkSync(htmlPath); } catch (e) { /* 临时页清理失败可忽略 */ }
+  return { totalCpu, advanced };
 }
 
 app.whenReady().then(async () => {

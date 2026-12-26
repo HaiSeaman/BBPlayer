@@ -6,7 +6,7 @@
 ![JavaScript](https://img.shields.io/badge/JavaScript-ES6+-F7DF1E?style=for-the-badge&logo=javascript&logoColor=black)
 ![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?style=for-the-badge&logo=windows&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)
-![Version](https://img.shields.io/badge/Version-1.10.1-ff3b4e?style=for-the-badge)
+![Version](https://img.shields.io/badge/Version-1.10.2-ff3b4e?style=for-the-badge)
 
 **A pure, lightweight, high-polish borderless media player for Windows**
 
@@ -36,6 +36,8 @@ It follows a **"Quiet Glass"** design philosophy: the player UI gets out of the 
 - **Drag-to-move window** on both the video surface and the titlebar (single click = play/pause, double click = fullscreen; double-click the titlebar = maximize/restore).
 - **Aspect-ratio auto-fit**: the window locks to the video's resolution to eliminate black bars; manually resizing unlocks it.
 - **Rainbow brand identity**: gradient play-triangle app icon (taskbar, EXE, and all file associations), rainbow progress bar with a fixed color band, and a transparent play/pause button with a gradient glyph.
+- **Lighter startup**: no FFmpeg probe or audio-engine creation during startup, cache cleanup and update checks deferred, and the audio pipeline is only built on first play/volume change with the saved volume applied directly.
+- **Steadier multi-window behavior**: settings merge only fields changed by this window, history clear/delete leaves a cross-window receipt so deleted entries don't reappear, and finishing a window drag no longer triggers accidental maximize/fullscreen.
 
 ### 🎬 Playback
 - **Multi-window playback**: open any video in its own independent player window — playlist hover button, header button, or double-clicking a file while the app is running.
@@ -67,7 +69,7 @@ When an audio file is loaded, the player transforms into a music screen:
 - **Narrow-window aware**: as the window narrows, the bottom dock tightens its spacing and button sizes; when one row no longer fits it becomes two centered rows, so every control stays inside the panel instead of being clipped or misplaced.
 
 ### 🔄 Auto-update
-- **Silent version check on startup** (about 3 seconds in, in the background); when there is **no update you are not disturbed at all**, and network errors time out silently too.
+- **Silent version check on startup** (about 8 seconds in, in the background); when there is **no update you are not disturbed at all**, and network errors time out silently too.
 - **Only a real update opens a dialog**, where you choose "Update" or "Cancel". Confirming downloads the installer automatically and launches it, with progress shown on the taskbar icon.
 - The installer build hands off to the Setup package; the portable build saves the new version next to the app and relaunches it (the old file can be deleted manually).
 
@@ -131,7 +133,7 @@ npm start
 
 ```bash
 npm install        # install dev dependencies (electron + electron-builder only)
-npm run verify     # run 4 headless checks (25 extensions / 36 converter / 51 renderer / wiring & security)
+npm run verify     # run 4 headless checks (25 extensions / 39 converter / 58 renderer / wiring & security)
 npm run build      # produce installer + portable exe into release-dist/
 ```
 

@@ -227,6 +227,40 @@ function makeVideoElement() {
   return el;
 }
 
+// 假 Web Audio：只实现 renderer.js 用到的节点，并记录构造次数与增益目标值
+function makeFakeAudioContext() {
+  const state = { instances: 0, gainTargets: [], gainValuesAtApply: [], sources: 0, resumes: 0, suspends: 0, last: null };
+  class FakeAudioContext {
+    constructor() {
+      state.instances++;
+      state.last = this;
+      this.state = 'running';
+      this.currentTime = 0;
+      this.destination = {};
+    }
+    createMediaElementSource() { state.sources++; return { connect() {} }; }
+    createGain() {
+      const gain = {
+        value: 1,
+        cancelScheduledValues() {},
+        setTargetAtTime(v) {
+          state.gainTargets.push(v);
+          state.gainValuesAtApply.push(gain.value); // 应用目标前的当前增益值（查首次是否从 1.0 滑到目标）
+        }
+      };
+      return { gain, connect() {} };
+    }
+    createAnalyser() { return { fftSize: 0, smoothingTimeConstant: 0, frequencyBinCount: 0, connect() {} }; }
+    createDynamicsCompressor() {
+      const param = () => ({ setValueAtTime() {} });
+      return { threshold: param(), knee: param(), ratio: param(), attack: param(), release: param(), connect() {} };
+    }
+    resume() { state.resumes++; this.state = 'running'; return Promise.resolve(); }
+    suspend() { state.suspends++; this.state = 'suspended'; return Promise.resolve(); }
+  }
+  return { FakeAudioContext, state };
+}
+
 // ============ 构建执行环境 ============
 
 function buildEnv(opts = {}) {
@@ -325,10 +359,7 @@ function buildEnv(opts = {}) {
     clearInterval: (id) => { timers.intervals.delete(id); },
     requestAnimationFrame: (fn) => { const id = rafId++; Promise.resolve().then(() => fn()); return id; },
     cancelAnimationFrame: () => {},
-    requestIdleCallback: (fn) => { Promise.resolve().then(() => fn({ timeRemaining: () => 10 })); return rafId++; },
-    cancelIdleCallback: () => {},
     URL: { createObjectURL: () => 'blob:mock', revokeObjectURL() {} },
-    Blob: class Blob { constructor(parts, o) { this.parts = parts; this.type = o && o.type; } },
     File: class File {
       constructor(parts, name) { this.name = name; this.size = 1; this.type = ''; this._parts = parts; }
       arrayBuffer() { return Promise.resolve(new ArrayBuffer(4)); }
@@ -340,15 +371,11 @@ function buildEnv(opts = {}) {
     innerHeight: 720,
     screenX: 0,
     screenY: 0,
-    AudioContext: undefined, // 默认不给 Web Audio：验证降级路径
+    AudioContext: opts.AudioContext, // 默认不给 Web Audio：验证降级路径
     addEventListener(type, fn) { (windowListeners[type] = windowListeners[type] || []).push(fn); },
     removeEventListener(type, fn) {
       const arr = windowListeners[type];
       if (arr) { const i = arr.indexOf(fn); if (i >= 0) arr.splice(i, 1); }
-    },
-    _windowListeners: windowListeners,
-    _dispatch(type, ev) {
-      for (const fn of (windowListeners[type] || []).slice()) fn(Object.assign({ type, target: body, preventDefault() {}, stopPropagation() {} }, ev || {}));
     }
   };
   sandbox.window = sandbox;
@@ -357,7 +384,7 @@ function buildEnv(opts = {}) {
   sandbox.electronAPI = electronAPI;
   sandbox.window.electronAPI = electronAPI;
 
-  return { sandbox, elements, byId, videoEl, ipcCalls, subscribers, timers, storage, windowListeners, document };
+  return { sandbox, elements, byId, videoEl, ipcCalls, subscribers, timers, storage, document };
 }
 
 // 执行 renderer.js 顶层脚本，返回环境
@@ -396,11 +423,6 @@ function runTimers(env, maxDelay = Infinity) {
 function hasTimer(env, ms) {
   for (const t of env.timers.timeouts.values()) if (t.ms === ms) return true;
   return false;
-}
-function dispatchWindow(env, type, ev) {
-  for (const fn of (env.windowListeners[type] || []).slice()) {
-    fn(Object.assign({ type, target: env.sandbox.document.body, preventDefault() {}, stopPropagation() {} }, ev || {}));
-  }
 }
 
 // ============ 第一组：顶层脚本必须无错执行（TDZ / ReferenceError 门禁） ============
@@ -453,6 +475,42 @@ ok('存档数据损坏时不会抛错，且非法值被钳制回安全范围', (
   assert.strictEqual(vm.runInContext('currentSpeed', context), 1, '非法倍速应保持默认 1');
   assert.strictEqual(vm.runInContext('currentSubtitleFontSize', context), 48, '字号上限应钳到 48');
   assert.strictEqual(vm.runInContext('subtitleOffset', context), 60, '偏移上限应钳到 60');
+});
+
+ok('启动阶段不创建 AudioContext，首次播放/调音量时才惰性建立音频增益管线', () => {
+  const fake = makeFakeAudioContext();
+  const env = buildEnv({ AudioContext: fake.FakeAudioContext });
+  env.sandbox.localStorage.setItem('bb_player_settings', JSON.stringify({ volume: 0.3 }));
+  const context = vm.createContext(env.sandbox);
+  env.context = context;
+  vm.runInContext(RENDERER_SRC, context, { filename: 'renderer.js' });
+  assert.strictEqual(fake.state.instances, 0, '启动阶段不得创建 AudioContext（否则首帧后卡顿 80~90ms）');
+  env.videoEl.play();
+  assert.strictEqual(fake.state.instances, 1, '首次播放应建立音频增益管线');
+  assert.strictEqual(fake.state.sources, 1, '同一个 video 的音源只能绑定一次');
+  assert.strictEqual(fake.state.gainTargets[0], 0.3, '恢复出来的 30% 音量必须作用到 gainNode');
+  assert.strictEqual(fake.state.gainValuesAtApply[0], 0.3,
+    '首次应用前增益初值必须已对齐存档音量，不能从 1.0 滑到 0.3（否则低音量/静音用户首播会爆音）');
+  callFn(env, 'updateVolume(1.5)');
+  assert.strictEqual(fake.state.instances, 1, '再次调音量不得重复创建 AudioContext');
+  assert.ok(fake.state.gainTargets.includes(1.5), '150% 增益档位必须真正作用到 gainNode');
+});
+
+ok('暂停休眠后调音量不唤醒 AudioContext，恢复播放时才唤醒', () => {
+  const fake = makeFakeAudioContext();
+  const env = buildEnv({ AudioContext: fake.FakeAudioContext });
+  env.context = vm.createContext(env.sandbox);
+  vm.runInContext(RENDERER_SRC, env.context, { filename: 'renderer.js' });
+  env.videoEl.play();
+  env.videoEl.pause();
+  runTimers(env, 8000);
+  assert.strictEqual(fake.state.suspends, 1, '暂停满 8 秒应自动挂起 AudioContext');
+  const resumesBefore = fake.state.resumes;
+  callFn(env, 'updateVolume(0.3)');
+  assert.strictEqual(fake.state.resumes, resumesBefore, '暂停态调音量不得唤醒已休眠的 AudioContext');
+  assert.strictEqual(fake.state.last.state, 'suspended');
+  env.videoEl.play();
+  assert.ok(fake.state.resumes > resumesBefore, '恢复播放时必须重新唤醒 AudioContext');
 });
 
 // ============ 第二组：纯逻辑函数 ============
@@ -716,8 +774,6 @@ async function playlistTest() {
       currentPlaylistIndex = -1;
       playMode = 'list-loop';
     `, env.context);
-    let called = -1;
-    vm.runInContext('_testPlayHook = (i) => { _testPlayedIndex = i; };', env.context);
     // 用真实函数跑：playPlaylistItem 会调用 loadAndPlayVideo（异步），这里只检查索引参数
     vm.runInContext(`
       _testPlayedIndex = null;
@@ -1009,7 +1065,7 @@ async function musicAndDurationTest() {
       env.videoEl._state.currentTime = 5;
       env.videoEl.dispatch('timeupdate');
       const written = progress.style.getPropertyValue('--progress');
-      assert.ok(written === undefined || written === '',
+      assert.ok(written === undefined,
         `时长 ${bad} 时不能把无效值写进 --progress（实际写入 ${JSON.stringify(written)}）`);
     }
     env.videoEl._state.duration = 100;
@@ -1143,6 +1199,131 @@ async function dragSubtitleRaceTest() {
     `换片后旧字幕文本仍被应用（实际应用了 ${JSON.stringify(parsedText)}）`);
   assert.ok(manualFor !== 'D:/media/videoB.mkv',
     `换片后 manualSubtitleFor 被污染为新片路径 ${JSON.stringify(manualFor)}`);
+}
+
+// 多窗口共享 localStorage：设置只合并本窗口改动的字段；另一窗口清空/删除历史后，
+// 正在播的窗口下一次打卡必须被压制，否则清空/删除会立刻被写回（假成功）。
+function multiWindowStorageTest() {
+  const shared = new Map();
+  const envs = [buildEnv(), buildEnv()];
+  for (const env of envs) {
+    const ls = env.sandbox.localStorage;
+    ls.getItem = (k) => (shared.has(k) ? shared.get(k) : null);
+    ls.setItem = (k, v) => shared.set(k, String(v));
+    ls.removeItem = (k) => shared.delete(k);
+    env.context = vm.createContext(env.sandbox);
+    vm.runInContext(RENDERER_SRC, env.context, { filename: 'renderer.js' });
+  }
+  const [a, b] = envs;
+  callFn(a, 'updateVolume(0.5)');
+  callFn(b, "currentSpeed = 1.5; playMode = 'random'; persistSettings();");
+  const settings = JSON.parse(shared.get('bb_player_settings'));
+  assert.strictEqual(settings.volume, 0.5, '窗口 B 写设置不得覆盖窗口 A 改过的音量');
+  assert.strictEqual(settings.speed, 1.5);
+  assert.strictEqual(settings.playMode, 'random');
+
+  callFn(a, `
+    currentFilePath = 'D:/v/a.mp4'; hasRealPath = true; isVideoLoaded = true;
+    video._state.paused = false; video._state.duration = 100; video._state.currentTime = 20;
+    lastSavedProgressSec = -1;
+    saveCurrentProgress();
+  `);
+  assert.ok((shared.get('bb_player_history') || '').includes('D:/v/a.mp4'), '窗口 A 正常打卡应写入历史');
+  callFn(b, `playlistView = 'history'; playlistClearBtn.click();`);
+  callFn(a, `
+    video._state.currentTime = 25; lastSavedProgressSec = -1;
+    saveCurrentProgress();
+  `);
+  const histRaw = shared.get('bb_player_history');
+  const hist = histRaw ? JSON.parse(histRaw) : {};
+  assert.strictEqual(hist['D:/v/a.mp4'], undefined, '另一窗口清空历史后，正在播的窗口不得再把该条写回');
+  assert.strictEqual(readVar(a, 'historySuppressedKey'), 'D:/v/a.mp4');
+}
+
+// 空列表时从历史视图点条目：空占位 div 也是 1 个 children，playPlaylistItem 的轻量高亮路径
+// 若只比 children.length 会误判 DOM 已同步 → 给占位 div 挂 active 而不重建真实列表项。
+async function historyClickEmptyPlaylistTest() {
+  const env = loadRenderer();
+  await waitForExtensions(env);
+  callFn(env, `
+    playlist = [];
+    playlistView = 'history';
+    currentPlaylistIndex = -1;
+    localStorage.setItem('bb_player_history', JSON.stringify({ 'D:/v/h.mp4': { t: 30, ts: 100 } }));
+    renderHistoryView();
+    playlistItemsContainer.dispatch('click', { target: playlistItemsContainer.children[0] });
+  `);
+  await Promise.resolve(); await Promise.resolve();
+  assert.strictEqual(callFn(env, 'playlistView'), 'list', '点历史条目后应切回列表视图');
+  assert.strictEqual(callFn(env, 'playlist.length'), 1, '历史条目应加入播放列表');
+  assert.strictEqual(callFn(env, 'playlistItemsContainer.children.length'), 1);
+  assert.strictEqual(callFn(env, "playlistItemsContainer.children[0].classList.contains('playlist-item')"), true,
+    '点历史条目后必须渲染真实列表项（不得把空占位当条目高亮）');
+  assert.strictEqual(callFn(env, "playlistItemsContainer.children[0].dataset.index"), '0', '列表项必须带 dataset.index');
+  assert.strictEqual(callFn(env, "playlistItemsContainer.children[0].classList.contains('active')"), true, '当前项必须高亮');
+}
+
+// 切到一个解析失败的媒体（prepareMedia 返回空串）：旧片仍在播，状态不得被半截清掉。
+// 特别是 hasRealPath 必须在加载成功后才更新，否则旧片的历史打卡/运行时兜底全部静默失效。
+async function failedSwitchKeepsStateTest() {
+  const env = loadRenderer({ prepareMedia: (p) => (String(p).includes('good') ? 'file:///D:/v/good.mp4' : '') });
+  await waitForExtensions(env);
+  await callFn(env, `
+    (async () => {
+      playlist = [
+        { target: 'D:/v/good.mp4', name: 'good.mp4', key: 'D:/v/good.mp4' },
+        { target: 'D:/v/bad.avi', name: 'bad.avi', key: 'D:/v/bad.avi' }
+      ];
+      currentPlaylistIndex = 0;
+      renderPlaylist();
+      await loadAndPlayVideo('D:/v/good.mp4');
+      playPlaylistItem(1);          // 播放 A 时点 B（B 解析失败）
+      await Promise.resolve();
+      await Promise.resolve();
+    })()
+  `);
+  assert.strictEqual(readVar(env, 'currentFilePath'), 'D:/v/good.mp4', '失败切换不得覆盖当前播放路径');
+  assert.strictEqual(readVar(env, 'hasRealPath'), true, '失败切换不得把旧片 hasRealPath 冲成 false');
+  assert.strictEqual(readVar(env, 'currentPlaylistIndex'), 0, '失败后必须回滚到最近一次成功加载的索引');
+  assert.strictEqual(callFn(env, "playlistItemsContainer.children[0].classList.contains('active')"), true,
+    '回滚后高亮必须回到正在播放的条目 A（不能停在失败的 B）');
+  assert.strictEqual(callFn(env, "playlistItemsContainer.children[1].classList.contains('active')"), false);
+}
+
+// 空播放器拖入字幕：没有视频可挂，不得把字幕渲染到空状态上
+function dragSubtitleNoVideoTest() {
+  const env = loadRenderer({ decodeSubtitleBuffer: () => '不应被调用' });
+  callFn(env, `
+    currentFilePath = '';
+    isVideoLoaded = false;
+    loadDraggedSubtitle({ arrayBuffer: () => { throw new Error('空播放器不应读取字幕文件'); } }, null);
+  `);
+  assert.ok(env.byId('global-toast').textContent.includes('当前没有正在播放的视频'),
+    '空播放器拖入字幕必须给出明确提示');
+}
+
+// 字幕对话框打开前锁定目标视频：对话框期间自动切集后，旧字幕不得挂到新片上
+async function subtitleDialogTokenTest() {
+  let resolveDialog = null;
+  const gate = new Promise((resolve) => { resolveDialog = resolve; });
+  const env = loadRenderer({
+    openSubtitleDialog: () => gate,
+    readTextFile: () => '1\n00:00:01,000 --> 00:00:02,000\n字幕'
+  });
+  await waitForExtensions(env);
+  callFn(env, `
+    window.__parsedSubtitle = null;
+    currentFilePath = 'D:/v/A.mp4';
+    isVideoLoaded = true;
+    parseAndApplySubtitle = (t) => { window.__parsedSubtitle = t; };
+    loadSubBtn.click();
+  `);
+  await Promise.resolve();
+  callFn(env, "currentFilePath = 'D:/v/B.mp4';");
+  resolveDialog('D:/v/sub.srt');
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  assert.strictEqual(env.sandbox.__parsedSubtitle, null, '对话框期间切片后旧字幕不得挂到新片上');
+  assert.strictEqual(readVar(env, 'manualSubtitleFor'), null, '被丢弃的字幕不得污染手动优先标记');
 }
 
 
@@ -1384,13 +1565,29 @@ function settingsAndResetSanityTest() {
     currentTimeEl.textContent = '01:23';
     durationEl.textContent = '04:56';
     if (titleBar) titleBar.classList.add('hide');
+    if (controlBar) controlBar.classList.add('hide');
+    controlsIdleTimer = setTimeout(() => {}, 3000);
+    pendingDropSubtitles.set('D:/v/x.mp4', '旧字幕');
+    manualSubtitleFor = 'D:/v/x.mp4';
     resetPlayerToEmpty();
   `);
   assert.strictEqual(callFn(env, 'videoTitleEl.textContent'), 'BBPlayer', '清空播放器后标题应复原');
   assert.strictEqual(callFn(env, 'currentTimeEl.textContent'), '00:00', '清空播放器后当前时间应归零');
   assert.strictEqual(callFn(env, 'durationEl.textContent'), '00:00', '清空播放器后总时长应归零');
   assert.strictEqual(callFn(env, "titleBar.classList.contains('hide')"), false, '清空播放器后标题栏不得保持隐藏');
+  assert.strictEqual(callFn(env, "controlBar.classList.contains('hide')"), false, '清空播放器后底部功能栏不得保持隐藏');
+  assert.strictEqual(callFn(env, 'controlsIdleTimer'), null, '清空播放器后控制栏闲置计时器必须清掉');
+  assert.strictEqual(callFn(env, 'pendingDropSubtitles.size'), 0, '清空播放器后旧的混拖字幕登记必须清空');
+  assert.strictEqual(callFn(env, 'manualSubtitleFor'), null, '清空播放器后手动字幕优先标记必须清空');
   assert.strictEqual(callFn(env, "customSubtitle.classList.contains('hidden')"), true, '清空播放器后字幕必须带 .hidden');
+
+  // 播放失败后 isVideoLoaded 必须复位，否则后续拖入新文件会被当成“已有片在播”不自动开播
+  callFn(env, `
+    currentFilePath = 'D:/v/bad.mp4';
+    isVideoLoaded = true;
+    video.dispatch('error', {});
+  `);
+  assert.strictEqual(readVar(env, 'isVideoLoaded'), false, '播放失败后 isVideoLoaded 必须复位');
 }
 
 // ============ 主流程 ============
@@ -1409,6 +1606,11 @@ function settingsAndResetSanityTest() {
   await okAsync('纯音频音乐模式判定与误判自愈', musicAndDurationTest);
   controlsAutoHideTest();
   await playlistViewSwitchTest();
+  ok('多窗口存储：设置互不覆盖、清空历史后其他窗口打卡被压制', multiWindowStorageTest);
+  await okAsync('空列表从历史视图点条目：必须渲染真实列表项而不是高亮空占位', historyClickEmptyPlaylistTest);
+  await okAsync('切换失败时旧片的 currentFilePath / hasRealPath 不得被半截清掉', failedSwitchKeepsStateTest);
+  ok('空播放器拖入字幕给出明确提示，不渲染到空状态', dragSubtitleNoVideoTest);
+  await okAsync('字幕对话框期间切片：旧字幕不得挂到新片上', subtitleDialogTokenTest);
   await fallbackTest();
   await okAsync('兜底换源后保持原来的播放/暂停状态（播放中换源不得停住）', fallbackResumePlaybackTest);
   ok('清空播放器后不视为已加载媒体（空状态标题栏常驻）', emptyStateHasNoMediaTest);
@@ -1426,4 +1628,7 @@ function settingsAndResetSanityTest() {
     process.exit(1);
   }
   console.log(`[OK] renderer 自检全部通过（${passed} 项）`);
-})();
+})().catch((e) => {
+  console.error('[失败] renderer 自检顶层异常:', (e && e.stack) || e);
+  process.exit(1);
+});

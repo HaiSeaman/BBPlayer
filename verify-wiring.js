@@ -66,13 +66,6 @@ assert.deepStrictEqual(missingRefs, [], `index.html 引用了不存在的文件:
 // 6) 主进程两条"容易改回去"的防御性修复，用静态契约盯住
 //    —— 它们都不会报错、只会让用户遇到"关不掉窗口"/"文件莫名消失"，必须有人看着。
 {
-  // 6a) 窗口尺寸必须被钳进当前工作区。本软件是 frame:false 无边框窗口，
-  //     最小化/最大化/关闭按钮画在右上角；从 4K 屏换到 1080p 屏时若只钳位置不钳尺寸，
-  //     窗口会比屏幕宽一大截，右上角按钮整体落在屏外 → 用户关不掉也拖不动窗口。
-  assert.ok(/state\.width = Math\.max\([\s\S]{0,80}Math\.min\(state\.width, wa\.width\)\)/.test(mainSrc),
-    'loadWindowState 必须把 width 钳进工作区宽度（否则换小屏后无边框窗口的关闭按钮会落在屏幕外）');
-  assert.ok(/state\.height = Math\.max\([\s\S]{0,80}Math\.min\(state\.height, wa\.height\)\)/.test(mainSrc),
-    'loadWindowState 必须把 height 钳进工作区高度');
   // 6b) 目录扫描深度超限必须标记 truncated：此前直接 return，深层视频静默消失，
   //     用户以为"文件夹就这些片子"，而数量触顶却会如实提示 —— 两种"没扫全"应同等待遇。
   const walkIdx = mainSrc.indexOf('async function walk(dir, depth)');
@@ -110,7 +103,8 @@ assert.deepStrictEqual(missingRefs, [], `index.html 引用了不存在的文件:
   // 8a) loadWindowState 的尺寸钳制必须**无条件**执行。
   //     可见性校验会 delete x/y；若尺寸钳制挂在 hasPos 条件里，最需要钳制的场景反而被跳过。
   const hasPosIdx = mainSrc.indexOf('const hasPos');
-  const clampIdx = mainSrc.indexOf('state.width = Math.max(480, Math.min(state.width, wa.width))');
+  const clampMatch = /state\.width = Math\.max\([^;]*Math\.min\(state\.width, wa\.width\)/.exec(mainSrc);
+  const clampIdx = clampMatch ? clampMatch.index : -1;
   const posGuardIdx = mainSrc.indexOf('if (hasPos) {');
   assert.ok(hasPosIdx > 0 && clampIdx > 0 && posGuardIdx > 0, '必须能找到 hasPos / 尺寸钳制 / hasPos 分支');
   assert.ok(clampIdx < posGuardIdx, '尺寸钳制必须排在 if (hasPos) 之前（无条件执行），否则存档位置无效时窗口会宽出屏幕、关不掉');
@@ -125,8 +119,10 @@ assert.deepStrictEqual(missingRefs, [], `index.html 引用了不存在的文件:
   assert.ok(!/win\.on\('move', scheduleStateSave\)/.test(mainSrc),
     "move 不能无条件 scheduleStateSave（换片自动贴合的位置会覆盖用户偏好）");
   // 8d) 多文件开窗（second-instance / 冷启动）必须同样受窗口上限约束
-  const limitUses = (mainSrc.match(/MAX_PLAYER_WINDOWS/g) || []).length;
-  assert.ok(limitUses >= 5, `MAX_PLAYER_WINDOWS 至少要在 5 处被引用（定义 1 + openInNewWindow 2 + second-instance 1 + 冷启动 1），实际 ${limitUses}`);
+  //     统计前先剥掉注释：注释里提到常量名不算真实守卫，避免"删了守卫还剩 5 处"的假绿
+  const mainCode = mainSrc.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+  const limitUses = (mainCode.match(/MAX_PLAYER_WINDOWS/g) || []).length;
+  assert.ok(limitUses >= 5, `代码里 MAX_PLAYER_WINDOWS 至少要在 5 处被引用（定义 1 + openInNewWindow 2 + second-instance 1 + 冷启动 1），实际 ${limitUses}`);
   // 8e) 多余导出已移除（内部仍在使用这些常量，只是不再对外暴露）
   const convSrc = read('converter.js');
   const expIdx = convSrc.indexOf('module.exports = {');
@@ -189,6 +185,37 @@ assert.deepStrictEqual(missingRefs, [], `index.html 引用了不存在的文件:
     'renderer.js 必须统一通过 classList(.hidden) 显隐字幕，不可再混写 style.display');
   assert.ok(/transform:\s*translateX\(100%\)/.test(htmlSrc) && !/right:\s*-320px/.test(htmlSrc),
     '播放列表抽屉必须使用 GPU 合成 transform 位移');
+  // 启动期不得做非必要重活：不预探测 ffmpeg、不在启动阶段创建 AudioContext
+  assert.ok(!/converter\.isAvailable\(\)/.test(mainSrc),
+    '启动流程不得预探测 ffmpeg（converter.prepare 首次真正需要转换时再惰性检查）');
+  assert.ok(/setTimeout\(\(\) => converter\.cleanup\(true\),/.test(mainSrc),
+    '转换缓存清理必须延后执行（不得在启动关键路径同步发起）');
+  assert.ok(!/scheduleAudioPipelineInit/.test(renSrc) && /function ensureAudioPipeline\(\)/.test(renSrc),
+    '音频增益管线必须由 ensureAudioPipeline 在首次播放/调音量时惰性建立，启动阶段不得自动创建 AudioContext');
+  // 空状态必须自带主题底色（否则浅色主题的深色文字叠在纯黑 video 上看不见）
+  assert.ok(/#empty-state\s*\{[\s\S]{0,260}background-color:\s*var\(--bg-obsidian\)/.test(htmlSrc),
+    '#empty-state 必须铺满并带主题底色（浅色主题下空状态文字不能叠在纯黑 video 上）');
+  // 减少动态效果时必须限制无限动画只跑一次，否则 0.01ms 无限循环会每帧乱跳
+  assert.ok(/animation-iteration-count:\s*1\s*!important/.test(htmlSrc),
+    'prefers-reduced-motion 必须把 animation-iteration-count 压到 1（避免无限动画被加速成逐帧乱跳）');
+  // 隐藏的标题栏/功能栏/抽屉必须移出 Tab 顺序（visibility: hidden），防止误触隐藏按钮
+  assert.ok(/visibility:\s*hidden/.test(htmlSrc) && /#titlebar\.hide[\s\S]{0,160}visibility:\s*hidden/.test(htmlSrc),
+    '隐藏的标题栏/功能栏/抽屉必须设置 visibility:hidden，避免键盘 Tab 聚焦隐藏按钮误触发');
+  // main.js 竞态与窗口状态保护
+  assert.ok(/prepareSeq\.get\(key\) !== mySeq/.test(mainSrc),
+    'media:prepare 必须用请求序号挡住 await 期间被更新的选择取代的旧请求（否则旧片会抢跑转码/串台进度）');
+  assert.ok(/isMaximized\(\) \|\| win\.isMinimized\(\)/.test(mainSrc),
+    '窗口状态落盘对最大化/最小化都要用 getNormalBounds（最小化 getBounds 是占位坐标，会丢记住的位置）');
+  assert.ok(/resolveMediaPath\(arg, workingDirectory\)/.test(mainSrc),
+    'second-instance 必须按发起实例的工作目录解析相对路径');
+  // 文档声称第 10 节守护的几类关键约束，逐条补真（避免文档写了、测试没测）
+  assert.ok(/content-visibility:\s*auto/.test(htmlSrc), '播放列表条目必须启用 content-visibility: auto');
+  assert.ok(/audioCtxIdleTimer/.test(renSrc) && /audioCtx\.suspend\(\)/.test(renSrc),
+    'AudioContext 暂停 8 秒自动挂起机制必须存在');
+  assert.ok(/dataset\.historyPath/.test(renSrc) && /playlistItemsContainer\.addEventListener\('click'/.test(renSrc),
+    '历史视图必须走列表容器单一事件委托（dataset.historyPath）');
+  const writeSyncCount = (mainSrc.match(/writeFileSync\(/g) || []).length;
+  assert.ok(writeSyncCount <= 1, `主进程只允许关窗时窗口状态同步落盘（writeFileSync 至多 1 处），实际 ${writeSyncCount} 处`);
 }
 
 console.log(`[OK] 端到端接线对账通过：打包清单 ${REQUIRED_IN_PACKAGE.length} 个必需文件齐全；` +

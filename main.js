@@ -21,6 +21,9 @@ app.commandLine.appendSwitch('disable-extensions');
 // === 多窗口支持：主窗口 + 若干“新窗口”弹窗，每个视频可独立窗口并发播放 ===
 let mainWindow = null; // 主窗口引用（second-instance 路由与窗口状态记忆使用）
 const playerWindows = new Set(); // 全部受信任播放器窗口（主窗口 + 新窗口弹窗），IPC 信任面
+const prepareSeq = new Map(); // 窗口 id → 最新 media:prepare 请求序号（挡住 await 期间被新选择取代的旧请求）
+const MIN_WINDOW_WIDTH = 480;
+const MIN_WINDOW_HEIGHT = 320;
 
 // 显示/唤起主窗口（最小化时恢复）；已销毁则重建
 function showMainWindow() {
@@ -52,16 +55,15 @@ converter.configure({
 // 解析命令行/"打开方式"传入的媒体文件路径（支持一次多个文件，按序返回绝对路径数组）。
 // Windows 下开发环境 Electron 命令行参数通常为：[electron.exe, ., path/to/file]
 // 打包后的生产环境为：[app.exe, path/to/file] 或包含各种开关参数
+function fileArgCandidates(argv) {
+  return Array.isArray(argv) ? argv.slice(1).filter(arg => arg && !arg.startsWith('--')) : [];
+}
 function parseFilePathFromArgs(argv) {
-  if (!argv || !Array.isArray(argv)) return [];
   const results = [];
-  for (let i = 1; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg && !arg.startsWith('--')) {
-      const ext = path.extname(arg).toLowerCase();
-      if (videoExtensions.has(ext) && fs.existsSync(arg)) {
-        results.push(path.resolve(arg));
-      }
+  for (const arg of fileArgCandidates(argv)) {
+    const ext = path.extname(arg).toLowerCase();
+    if (videoExtensions.has(ext) && fs.existsSync(arg)) {
+      results.push(path.resolve(arg));
     }
   }
   return results;
@@ -74,23 +76,24 @@ const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
   app.quit();
 } else {
-  app.on('second-instance', (event, commandLine) => {
+  app.on('second-instance', (event, commandLine, workingDirectory) => {
     // 运行中再次打开视频文件：多文件逐个开独立窗口播放（复用现有新窗口机制，天然处理加载时序）；
     // 无文件参数（如重复双击 exe）则唤起/显示主窗口（最小化时也恢复前置）。
     // 延迟到 ready 后再建窗：开机自启期双实例竞争时 app 可能尚未就绪，直接 new BrowserWindow 会抛异常崩溃。
     app.whenReady().then(async () => {
-      const candidates = Array.isArray(commandLine)
-        ? commandLine.slice(1).filter(arg => arg && !arg.startsWith('--'))
-        : [];
-      // 异步校验，避免运行中同步 existsSync 阻塞主进程
-      const resolved = await Promise.all(candidates.map(resolveMediaPath));
+      const candidates = fileArgCandidates(commandLine);
+      // 异步校验，避免运行中同步 existsSync 阻塞主进程；相对路径按发起实例的工作目录解析
+      const resolved = await Promise.all(candidates.map(arg => resolveMediaPath(arg, workingDirectory)));
       const filePaths = resolved.filter(Boolean);
       if (filePaths.length > 0) {
         // 同样受窗口上限约束：一次"打开方式"选中大量文件时，不能绕开 MAX_PLAYER_WINDOWS 开满窗口
+        let opened = 0;
         for (const p of filePaths) {
           if (playerWindows.size >= MAX_PLAYER_WINDOWS) break;
           createPlayerWindow({ isMain: false, initialFile: p });
+          opened++;
         }
+        if (opened < filePaths.length) showMainWindow(); // 达到窗口上限被丢弃的请求至少给个可见反馈
         return;
       }
       showMainWindow();
@@ -127,8 +130,8 @@ function loadWindowState() {
       const wa = hasPos
         ? screen.getDisplayMatching({ x: state.x, y: state.y, width: state.width, height: state.height }).workArea
         : screen.getPrimaryDisplay().workArea;
-      state.width = Math.max(480, Math.min(state.width, wa.width));
-      state.height = Math.max(320, Math.min(state.height, wa.height));
+      state.width = Math.max(MIN_WINDOW_WIDTH, Math.min(state.width, wa.width));
+      state.height = Math.max(MIN_WINDOW_HEIGHT, Math.min(state.height, wa.height));
       if (hasPos) {
         state.x = Math.min(Math.max(state.x, wa.x), wa.x + wa.width - state.width);
         state.y = Math.min(Math.max(state.y, wa.y), wa.y + wa.height - state.height);
@@ -162,8 +165,8 @@ function createPlayerWindow(options = {}) {
     height: (savedState && savedState.height) || 650,
     x: savedState ? savedState.x : undefined,
     y: savedState ? savedState.y : undefined,
-    minWidth: 480,
-    minHeight: 320,
+    minWidth: MIN_WINDOW_WIDTH,
+    minHeight: MIN_WINDOW_HEIGHT,
     frame: false, // 默认无边框
     backgroundColor: '#08090C',
     title: 'BBPlayer',
@@ -204,6 +207,7 @@ function createPlayerWindow(options = {}) {
   win.on('closed', () => {
     playerWindows.delete(win);
     if (isMain) mainWindow = null;
+    prepareSeq.delete(String(win.id));
     converter.invalidate(String(win.id)); // 窗口关了，它正在跑的转换立刻停掉
   });
 
@@ -257,18 +261,25 @@ function createPlayerWindow(options = {}) {
   // 仅主窗口记忆窗口大小/位置（弹窗每次级联展开，不做持久化）
   if (isMain) {
     // 窗口大小/位置变化时保存状态（防抖，全屏时不记录）。
-    // 最大化时落盘 getNormalBounds()（恢复后的正常边界）而非工作区整块，
-    // 并附带 maximized 标志供下次启动恢复，避免"伪最大化"占满屏幕。
+    // 最大化/最小化时落盘 getNormalBounds()（恢复后的正常边界）：最大化时避免"伪最大化"占满屏幕，
+    // 最小化时避免把 Windows 的最小化占位坐标写进存档（下次启动会因位置无效被重置）。
     let stateSaveTimer = null;
+    let stateWriteVersion = 0;
+    let stateWriteQueue = Promise.resolve();
     const writeWindowState = (sync = false) => {
       if (!win || win.isDestroyed() || win.isFullScreen()) return;
       try {
-        const bounds = win.isMaximized() ? win.getNormalBounds() : win.getBounds();
+        const bounds = (win.isMaximized() || win.isMinimized()) ? win.getNormalBounds() : win.getBounds();
         const json = JSON.stringify({ ...bounds, maximized: win.isMaximized() });
+        const version = ++stateWriteVersion;
         if (sync) {
           fs.writeFileSync(windowStateFile, json, 'utf8');
         } else {
-          fs.promises.writeFile(windowStateFile, json, 'utf8').catch(() => {});
+          // 串行队列 + 版本号：更晚的写入（或关窗同步落盘）已发生则丢弃过期异步写，避免旧数据覆盖新状态
+          stateWriteQueue = stateWriteQueue.then(() => {
+            if (version !== stateWriteVersion) return;
+            return fs.promises.writeFile(windowStateFile, json, 'utf8');
+          }).catch(() => {});
         }
       } catch (e) {
         // 忽略写入失败
@@ -337,22 +348,18 @@ app.whenReady().then(() => {
   // 否则第二个实例仍可能抢先建出窗口、跑一遍缓存清理和更新检查（表现为"闪一下黑窗"）。
   if (!gotTheLock) return;
   mainWindow = createPlayerWindow({ isMain: true });
-  // 启动时清一次缓存（残留的 .part.mp4 碎片 + 超过上限的旧产物），失败不影响使用
-  converter.cleanup(true);
-  converter.isAvailable().then((ok) => {
-    if (!ok) {
-      console.warn('[BBPlayer] 未找到内置转换器，avi/flv/wmv/ts/rmvb 等格式将无法播放：', converter.ffmpegPath());
-    }
-  });
   // 监听显示器热插拔与 DPI/分辨率变动，刷新 window-move 的工作区并集缓存
   const clearDisplayCache = () => { cachedDisplayUnion = null; };
   screen.on('display-added', clearDisplayCache);
   screen.on('display-removed', clearDisplayCache);
   screen.on('display-metrics-changed', clearDisplayCache);
 
-  // 延后 3 秒再查更新：避免和启动期的 ffmpeg 探测/首帧渲染抢网络与主线程；
-  // 只有发现新版本才会弹窗，没有更新或检查失败都保持安静。
-  setTimeout(() => updater.checkForUpdates(mainWindow), 3000);
+  // 启动杂务延后到启动完成之后，避免和首帧渲染/交互抢磁盘与网络：
+  // - 转换缓存清理（残留 .part.mp4 碎片 + 超上限旧产物，失败不影响使用）
+  // - 更新检查（只有发现新版本才弹窗，没有更新或检查失败都保持安静）
+  // 内置 ffmpeg 探测已移出启动路径：converter.prepare 首次真正需要转换时才调用 isAvailable()。
+  setTimeout(() => converter.cleanup(true), 5000);
+  setTimeout(() => updater.checkForUpdates(mainWindow), 8000);
 });
 
 // 退出前杀掉正在跑的 ffmpeg，避免留下孤儿进程一直占 CPU
@@ -425,9 +432,9 @@ ipcMain.on('window:openInNewWindow', async (event, filePath) => {
 //
 // 入参校验一律异步（fs.promises）：同步 existsSync 会阻塞主进程事件循环，
 // 多窗口并存时等于把所有窗口的按钮与 IPC 一起卡住（与 file:findCover 同一纪律）。
-async function resolveMediaPath(filePath) {
+async function resolveMediaPath(filePath, baseDir) {
   if (typeof filePath !== 'string' || !filePath) return '';
-  const abs = path.resolve(filePath);
+  const abs = baseDir ? path.resolve(baseDir, filePath) : path.resolve(filePath);
   if (!videoExtensions.has(path.extname(abs).toLowerCase())) return '';
   try {
     const st = await fs.promises.stat(abs);
@@ -442,13 +449,20 @@ ipcMain.handle('media:prepare', async (event, filePath, force) => {
   if (!isTrustedSender(event)) return '';
   const win = windowOf(event);
   if (!win) return '';
-  const abs = await resolveMediaPath(filePath);
-  if (!abs) return '';
-
   const tier = (force === 'transcode' || force === 'audiofix') ? force : null;
   const key = String(win.id);
-  // 同一窗口切换到别的文件 → 作废它上一次的转换（运行时兜底的强制请求不走这里，避免打断自己）
-  if (!tier) converter.invalidate(key);
+  // 必须在任何 await 之前作废上一次转换并记下本次请求序号：否则快速连选 A→B 时，
+  // 若 A 的 stat 比 B 晚返回，A 会拿着“当前最新代号”进入 prepare，和 B 双双有效，
+  // 导致过期 A 继续转码/串台进度/抢走 pinned 产物。运行时兜底的强制请求（force）不走这一套。
+  let mySeq = 0;
+  if (!tier) {
+    converter.invalidate(key);
+    mySeq = (prepareSeq.get(key) || 0) + 1;
+    prepareSeq.set(key, mySeq);
+  }
+  const abs = await resolveMediaPath(filePath);
+  if (!abs) return '';
+  if (!tier && prepareSeq.get(key) !== mySeq) return ''; // 等待期间已有更新的选择，本次作废
 
   try {
     const result = await converter.prepare(abs, {
@@ -801,7 +815,7 @@ ipcMain.handle('resize-window-to-video', (event, payload) => {
 
   let lockAspect = true;
   // 过窄时以最小宽度补偿；若补偿导致高度超限（极端竖屏视频），优先保证不溢出屏幕并解除比例锁
-  const minWidth = 480;
+  const minWidth = MIN_WINDOW_WIDTH;
   if (targetWidth < minWidth) {
     targetWidth = minWidth;
     targetHeight = Math.round(targetWidth / aspectRatio);
@@ -811,7 +825,7 @@ ipcMain.handle('resize-window-to-video', (event, payload) => {
     }
   }
   // 过矮时以最小高度补偿；若补偿导致宽度超限（极端超宽视频），优先不溢出屏幕并解除比例锁
-  const minHeight = 320;
+  const minHeight = MIN_WINDOW_HEIGHT;
   if (targetHeight < minHeight) {
     targetHeight = minHeight;
     targetWidth = Math.round(targetHeight * aspectRatio);
@@ -864,7 +878,7 @@ ipcMain.on('window-move', (event, payload) => {
   const { x, y } = payload;
   // isFinite 校验不可省：NaN 的 typeof 同样是 'number'，漏掉会把 NaN 喂给 setPosition
   if (typeof x !== 'number' || typeof y !== 'number' || !isFinite(x) || !isFinite(y)) return;
-  if (win.isFullScreen()) return; // 全屏状态下禁止拖动窗口
+  if (win.isFullScreen() || win.isMaximized()) return; // 全屏/最大化状态下禁止拖动窗口
 
   const bounds = win.getBounds();
   const { left, top, right, bottom } = getDisplayUnion();

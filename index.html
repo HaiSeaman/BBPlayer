@@ -64,10 +64,6 @@
       --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.5);
       --shadow-tooltip: 0 6px 16px rgba(0, 0, 0, 0.5);
       --danger-text: #ff4d4f;
-      --spectrum-top: rgba(0, 242, 254, 0.92);
-      --spectrum-mid: rgba(79, 172, 254, 0.9);
-      --spectrum-bot: rgba(79, 172, 254, 0.18);
-      --spectrum-glow: rgba(0, 242, 254, 0.35);
       --item-hover: rgba(255, 255, 255, 0.05);
       /* 窗口按键悬停底色：深色调块（深浅两主题下都比背景醒目），图标默认用主文字色 */
       --win-hover: rgba(30, 41, 59, 0.85);
@@ -118,10 +114,6 @@
       --shadow-popover: 0 12px 28px rgba(30, 60, 100, 0.18);
       --shadow-tooltip: 0 6px 16px rgba(30, 60, 100, 0.16);
       --danger-text: #dc2626;
-      --spectrum-top: rgba(2, 132, 199, 0.92);
-      --spectrum-mid: rgba(59, 130, 246, 0.88);
-      --spectrum-bot: rgba(59, 130, 246, 0.18);
-      --spectrum-glow: rgba(2, 132, 199, 0.28);
       --item-hover: rgba(20, 45, 80, 0.06);
       --win-hover: rgba(20, 45, 80, 0.14);
       --shadow-drawer: -10px 0 24px rgba(30, 60, 100, 0.16);
@@ -311,10 +303,10 @@
       opacity: 0.92;
     }
 
-    /* 外挂字幕显示区（bottom 为静态值，无位移逻辑，不需要过渡动画） */
+    /* 外挂字幕显示区（bottom 要高于底部功能栏顶边 106px，否则控制栏显示时字幕下半被遮挡） */
     #custom-subtitle-overlay {
       position: absolute;
-      bottom: 90px;
+      bottom: 118px;
       left: 5%;
       width: 90%;
       text-align: center;
@@ -344,11 +336,14 @@
     /* 空状态 - 黑曜石晶质感视觉 */
     #empty-state {
       position: absolute;
+      inset: 0;
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
       z-index: 5;
+      /* 铺满并带主题底色：否则浅色主题的深色文字会直接叠在纯黑 video 底上看不清 */
+      background-color: var(--bg-obsidian);
       color: var(--text-secondary);
       pointer-events: auto;
       text-align: center;
@@ -464,6 +459,8 @@
     #titlebar.hide {
       opacity: 0;
       pointer-events: none;
+      visibility: hidden; /* 收起后不可 Tab 聚焦（防止误触隐藏的窗口关闭按钮） */
+      transition: opacity 0.12s ease-out, visibility 0s linear 0.12s;
     }
 
     .title-area {
@@ -575,6 +572,9 @@
       opacity: 0;
       transform: translate(-50%, 16px);
       pointer-events: none;
+      /* 收起后不可 Tab 聚焦（隐藏按钮不该再被键盘误触）；延迟到淡出结束才隐藏，保留收起动画 */
+      visibility: hidden;
+      transition: opacity 0.35s cubic-bezier(0.16, 1, 0.3, 1), transform 0.35s cubic-bezier(0.16, 1, 0.3, 1), visibility 0s linear 0.35s;
       /* 收起时彻底关闭毛玻璃：不可见时的模糊纯属白算。更关键的是，设备像素比(dpr)变化会
          重建 backdrop-filter 的模糊缓存，若隐藏时仍挂着模糊，纯音频播放等"控制栏一直藏着"
          的场景会因 dpr 抖动反复重建，每帧都白烧一次 GPU。关闭后这类开销归零。 */
@@ -742,6 +742,7 @@
     }
 
     #btn-play:hover {
+      background: var(--ctrl-hover-bg);
       transform: scale(1.05);
     }
 
@@ -885,7 +886,7 @@
     /* 上次播放记忆续播提示条 */
     #resume-toast {
       position: absolute;
-      bottom: 96px;
+      bottom: 118px;
       left: 28px;
       background: var(--surface-raised);
       border: 1px solid var(--panel-border);
@@ -934,14 +935,19 @@
       display: flex;
       flex-direction: column;
       transform: translateX(100%);
-      transition: transform 0.35s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.25s ease;
+      /* 关闭时不可见且移出 Tab 顺序：隐藏的「清空播放列表」等按钮不能被 Tab 误触；延迟到滑出结束再隐藏 */
+      visibility: hidden;
+      transition: transform 0.35s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.25s ease, visibility 0s linear 0.35s;
       /* 关闭时投影设为全透明：面板只是平移到窗口外，投影仍会渗进窗口右边框形成黑边 */
       box-shadow: -10px 0 30px rgba(0, 0, 0, 0);
     }
 
     #playlist-panel.open {
       transform: translateX(0);
+      visibility: visible;
       box-shadow: var(--shadow-drawer);
+      /* 打开时立刻可见（不能沿用 base 里延迟 0.35s 的 visibility，否则滑入过程整块空白） */
+      transition: transform 0.35s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.25s ease;
     }
 
     .playlist-header {
@@ -980,6 +986,10 @@
       color: var(--text-secondary);
     }
 
+    /* 补回被后置 .ctrl-btn.small 覆盖的悬停/激活色（同特异性，靠后规则原本会吃掉状态反馈） */
+    .ctrl-btn.small:hover { color: var(--text-primary); }
+    .ctrl-btn.small.active { color: var(--accent-text); }
+
     .ctrl-btn.small svg {
       width: 14px;
       height: 14px;
@@ -991,6 +1001,11 @@
       padding: 10px;
       -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 22px, #000 calc(100% - 22px), transparent 100%);
       mask-image: linear-gradient(to bottom, transparent 0, #000 22px, #000 calc(100% - 22px), transparent 100%);
+    }
+
+    /* 抽屉打开时底部给悬浮功能栏留出空间：否则最后几条会被功能栏盖住点不到（功能栏停留热区自动唤出） */
+    #playlist-panel.open .playlist-items {
+      padding-bottom: 120px;
     }
 
     .playlist-item {
@@ -1188,6 +1203,9 @@
       #resume-toast {
         bottom: 150px;
       }
+      #playlist-panel.open .playlist-items {
+        padding-bottom: 150px;
+      }
     }
 
     /* 更窄（≤600 留足余量，最小窗口 480px）：整体再缩一档，保证每组仍是单排、按键清晰可点 */
@@ -1237,11 +1255,43 @@
       }
     }
 
+    /* 矮窗口：空状态重心上移并压缩，避免「选择文件 / 打开文件夹」被底部悬浮功能栏盖住 */
+    @media (max-height: 520px) {
+      #empty-state {
+        justify-content: flex-start;
+        padding: 50px 20px 0;
+      }
+      #empty-state .brand-logo-container {
+        width: 56px;
+        height: 56px;
+        margin-bottom: 8px;
+        border-radius: 18px;
+      }
+      #empty-state .brand-logo-container svg {
+        width: 30px;
+        height: 30px;
+      }
+      #empty-state h2 {
+        font-size: 18px;
+        margin-bottom: 4px;
+      }
+      #empty-state p {
+        font-size: 12px;
+        margin-bottom: 10px;
+      }
+      .empty-actions .btn-primary,
+      .empty-actions .btn-ghost {
+        padding: 8px 18px;
+        font-size: 13px;
+      }
+    }
+
     /* 尊重系统"减少动态效果"偏好 */
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after {
         transition-duration: 0.01ms !important;
         animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important; /* 否则无限动画被压成 0.01ms 循环，每帧乱跳比原动画更晃 */
       }
     }
   </style>
@@ -1256,7 +1306,7 @@
           <svg viewBox="0 0 24 24" fill="none">
             <path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5" stroke="url(#logoGlow)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
             <defs>
-              <linearGradient id="logoGlow" x1="0" y1="0" x2="24" y2="24">
+              <linearGradient id="logoGlow" x1="0%" y1="0%" x2="100%" y2="100%">
                 <stop offset="0%" class="rw-1"/>
                 <stop offset="25%" class="rw-3"/>
                 <stop offset="50%" class="rw-4"/>

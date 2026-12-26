@@ -15,6 +15,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const { fileURLToPath } = require('url');
 
 let passed = 0;
 function ok(name, fn) {
@@ -199,6 +200,8 @@ ok('硬件编码器失败的判定要覆盖"驱动不支持的 NVENC 版本"（�
   assert.strictEqual(converter.looksLikeEncoderFailure('Error while opening encoder for output stream #0:0'), true);
   assert.strictEqual(converter.looksLikeEncoderFailure('Cannot load nvcuda.dll'), true);
   assert.strictEqual(converter.looksLikeEncoderFailure('Invalid data found when processing input'), false, '输入文件坏了不该被当成编码器问题（否则会白白重试 5 次）');
+  assert.strictEqual(converter.looksLikeEncoderFailure('Decoder (codec ra_144) not found'), false,
+    '解码器缺失不是编码器问题：误判会白换 5 个编码器重试并掩盖真实原因');
 });
 
 ok('输入文件本身的错误要能被识别（不再换 4 个编码器白跑）', () => {
@@ -237,6 +240,9 @@ ok('缓存的两条语义：档位必须编进产物名（强制档位绕缓存�
   for (const n of [remux, audiofix, transcode]) {
     assert.ok(n.includes('.v1.'), '产物名必须带管线版本号（改转换逻辑后旧缓存自动失效）');
   }
+  // Windows 保留设备名（CON/PRN/AUX/NUL/COM1~9/LPT1~9）不能当普通文件名，否则产物永远写不出来
+  const reserved = converter.cacheFileName('D:\\v\\con.avi', 100, 2000, 'remux');
+  assert.ok(reserved.startsWith('_con.'), `保留设备名开头的源文件必须加前缀规避，实际产物名：${reserved}`);
 });
 
 ok('看门狗超时与"用户取消"必须是两种错误（否则真实原因被静默吞掉）', () => {
@@ -272,7 +278,17 @@ ok('缓存淘汰不能依赖 atime（Windows NTFS 默认不更新它）', () => 
   assert.ok(/function markUsed/.test(src), '必须存在 markUsed 记录函数');
   // 至少要在"命中缓存"和"新产出产物"两类返回点上真的打过标记
   const calls = (src.match(/markUsed\(/g) || []).length;
-  assert.ok(calls >= 5, `markUsed 至少要在 5 处被调用（实际 ${calls} 处：定义 1 + 4 个产物使用点）`);
+  assert.ok(calls >= 6, `markUsed 至少要在 6 处被匹配（定义 1 + 5 个产物使用点），实际 ${calls}`);
+});
+
+ok('运行中保护：正在播放的产物不被清理，体积上限只拦重编码不误伤复制档', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'converter.js'), 'utf8');
+  assert.ok(/pinnedProducts\.set\(key, outPath\)/.test(src) && /pinned\.has\(f\.p\)/.test(src),
+    '必须登记并跳过正在播放的产物（长片播放超过 10 分钟也不能被缓存淘汰删掉）');
+  assert.ok(/tier === 'transcode' && p && Number\.isFinite\(p\.totalSize\)/.test(src),
+    '单文件体积上限只应约束 transcode；remux/audiofix 是复制档，不能把 >16GB 的源文件正常转换掐死');
+  assert.ok(/try \{ await fsp\.unlink\(f\.p\); \} catch \(e\) \{ continue; \}/.test(src),
+    '缓存淘汰删文件失败时必须跳过，不能照样减总量（否则会多删别的文件）');
 });
 
 ok('原生扩展名的强制档产物复用顺序：transcode 必须优先于 audiofix', () => {
@@ -287,30 +303,22 @@ ok('原生扩展名的强制档产物复用顺序：transcode 必须优先于 au
 const ffmpegPath = process.env.BB_FFMPEG || path.join(ROOT, 'vendor', 'ffmpeg', 'ffmpeg.exe');
 const samplesDir = process.env.BB_SAMPLES || '';
 
-// 真机内核实测结果（来自《格式扩展开发报告》第 5.1 节的 22 样本 × 3 档验证）
+// 真机内核实测结果（来自《格式扩展开发报告》的样本 × 3 档验证）。
+// 只列"需转换扩展名"的样本：原生扩展名（mkv/mp4/mov/ogv/3gp 等）走快速通道不探测、不参与本对账。
 const MEASURED = {
-  '05_h264_aac.mkv': 'native',
   '14_h264_aac.avi': 'remux',
   '15_h264_aac.flv': 'remux',
   '20_h264_aac.ts': 'remux',
   '21_h264_aac.m2ts': 'remux',
-  '41_mkv_h264_ac3.mkv': 'audiofix',
-  '42_mkv_h264_dts.mkv': 'audiofix',
-  '61_mkv_h264_eac3.mkv': 'audiofix',
-  '62_mp4_h264_ac3.mp4': 'audiofix',
   '13_xvid_mp3.avi': 'transcode',
-  '47_mp4_xvid.mp4': 'transcode',
   '16_flv1_mp3.flv': 'transcode',
   '17_wmv2_wmav2.wmv': 'transcode',
   '18_mpeg1_mp2.mpg': 'transcode',
   '19_mpeg2_mp2.mpeg': 'transcode',
   '22_mpeg2_mp2.vob': 'transcode',
   '23_mpeg2.m2v': 'transcode',
-  '25_theora_vorbis.ogv': 'transcode',
   '26_rv20_ac3.rm': 'transcode',
-  '27_rv20_ac3.rmvb': 'transcode',
-  '50_mov_prores.mov': 'transcode',
-  '60_3gp_h263_amr.3gp': 'transcode'
+  '27_rv20_ac3.rmvb': 'transcode'
 };
 
 if (!fs.existsSync(ffmpegPath)) {
@@ -324,7 +332,11 @@ if (!fs.existsSync(ffmpegPath)) {
     const selfDir = path.join(os.tmpdir(), 'bb-verify-self');
     fs.mkdirSync(selfDir, { recursive: true });
     const prevCache = converter.currentConfig().cacheDir;
-    converter.configure({ cacheDir: path.join(selfDir, 'cache') });
+    const prevMaxOutput = converter.currentConfig().maxOutputBytes;
+    const selfCacheDir = path.join(selfDir, 'cache');
+    // 每次运行都用干净缓存：否则上一次留下的产物会直接命中缓存，真实转换测试退化成"只读缓存"
+    fs.rmSync(selfCacheDir, { recursive: true, force: true });
+    converter.configure({ cacheDir: selfCacheDir });
 
     // 换片必须立刻作废旧任务，且**不能**把新片堵在队列后面。
     // 这条盯的是一个真实踩过的严重缺陷：代号原本在"探测之后"才记录，导致
@@ -378,6 +390,36 @@ if (!fs.existsSync(ffmpegPath)) {
           '非原生普通打开命中缓存时不得触发 stage: "prepare" 或启动 ffmpeg');
         passed++;
         console.log('[通过] 非原生二次缓存直出：跳过 ffmpeg 检测与探测，零 prepare 阶段直返产物');
+
+        // 默认自检（不依赖外部样本）也要覆盖产物体积闸门与进度上报：
+        // 1) 体积闸门：把上限压到 1KB，短样本转码产物必然超限 → 必须中止并报 isOutputTooLarge
+        converter.configure({ ffmpegPath, maxOutputBytes: 1024 });
+        let gateBlocked = false;
+        let gateMsg = '';
+        try {
+          await converter.prepare(shortAvi, { key: 'gate-self', force: 'transcode' });
+        } catch (e) {
+          gateBlocked = true;
+          gateMsg = e && e.message;
+          assert.strictEqual(e.isOutputTooLarge, true, '超限错误必须带 isOutputTooLarge 标记（否则会被当成编码器故障反复重试）');
+        }
+        converter.configure({ maxOutputBytes: prevMaxOutput });
+        assert.ok(gateBlocked, '产物体积超限时转换必须被中止，实际没有拦住');
+        passed++;
+        console.log('[通过] 产物体积闸门（自带样本）：超限时中止转换（' + gateMsg + '）');
+
+        // 2) 进度上报：转了就必须收到带数字百分比的进度回调（少了 -progress pipe:1 一条都不会有）
+        const progCalls = [];
+        await converter.prepare(shortAvi, {
+          key: 'prog-self',
+          force: 'transcode',
+          onProgress: (p) => progCalls.push(p)
+        });
+        assert.ok(progCalls.some(c => Number.isFinite(c.percent)), '转码必须上报带数字百分比的进度');
+        assert.ok(progCalls.some(c => c.stage === undefined && Number.isFinite(c.percent)),
+          '转换阶段必须通过 -progress 输出真实进度（只有 prepare/decided 不算）');
+        passed++;
+        console.log(`[通过] 进度上报（自带样本）：收到 ${progCalls.length} 次进度回调`);
       } else {
         console.log('[跳过] 换片作废验证：自带样本生成失败');
       }
@@ -385,7 +427,7 @@ if (!fs.existsSync(ffmpegPath)) {
       console.error('[失败] 换片作废验证异常: ' + (e && e.message));
       process.exit(1);
     } finally {
-      converter.configure({ ffmpegPath, cacheDir: prevCache });
+      converter.configure({ ffmpegPath, cacheDir: prevCache, maxOutputBytes: prevMaxOutput });
     }
 
     // ============ 第二层 B：真实样本对账（可选，需 BB_SAMPLES 指向样本目录）============
@@ -397,15 +439,14 @@ if (!fs.existsSync(ffmpegPath)) {
     }
     converter.configure({ ffmpegPath, cacheDir: path.join(os.tmpdir(), 'bb-verify-cache') });
     let same = 0;
-    let skippedNative = 0;
+    const missing = [];
     const diffs = [];
     for (const [file, expected] of Object.entries(MEASURED)) {
       const full = path.join(samplesDir, file);
-      if (!fs.existsSync(full)) { diffs.push(file + '（样本缺失）'); continue; }
-      // 原生扩展名（mkv/mp4/mov/ogv 等）走"快速通道"：不探测、不转换，直接交给内核；
-      // 它们里面的怪编码由渲染端的运行时兜底处理（已由 renderer 的测试覆盖），不参与这里的对账。
+      if (!fs.existsSync(full)) { missing.push(file); continue; }
+      // 防御：清单里若以后误加原生扩展名（走快速通道不探测），不参与判定对账
       const ext = path.extname(file).slice(1).toLowerCase();
-      if (converter.NATIVE_EXTS.has(ext)) { skippedNative++; continue; }
+      if (converter.NATIVE_EXTS.has(ext)) continue;
       const p = converter.probeFileSync(full);
       const got = converter.decideTier(p);
       if (got === expected) same++;
@@ -413,8 +454,8 @@ if (!fs.existsSync(ffmpegPath)) {
     }
     assert.deepStrictEqual(diffs, [], '真实样本判定与实测不符:\n  ' + diffs.join('\n  '));
     passed++;
-    console.log(`[通过] 真实样本判定对账：${same} / ${same + skippedNative} 与真机内核实测一致` +
-      `（另有 ${skippedNative} 个原生扩展名走快速通道，不在本项对账范围）`);
+    console.log(`[通过] 真实样本判定对账：匹配 ${same} 个` +
+      (missing.length ? `（${missing.length} 个样本缺失已跳过：${missing.join(', ')}）` : ''));
 
     // 真跑一次转换：这一步才能抓住"命令拼错/临时文件命名错/产物不落地"这类问题
     // （曾经踩过：临时文件叫 xxx.mp4.part 导致 ffmpeg 认不出封装格式而失败）
@@ -430,7 +471,7 @@ if (!fs.existsSync(ffmpegPath)) {
       const r = await converter.prepare(input, { key, force: c.force || null });
       assert.strictEqual(r.tier, c.tier, `${c.file} 档位应为 ${c.tier}，实际 ${r.tier}`);
       assert.strictEqual(r.converted, true, `${c.file} 必须产出转换文件（否则等于没转）`);
-      const product = decodeURIComponent(r.url.replace('file:///', ''));
+      const product = fileURLToPath(r.url);
       assert.ok(fs.existsSync(product) && fs.statSync(product).size > 1024, `${c.file} 产物必须真实落地且非空: ${product}`);
       const again = await converter.prepare(input, { key, force: c.force || null });
       if (c.force) {

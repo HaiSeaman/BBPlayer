@@ -145,7 +145,7 @@ const addFolderBtn = document.getElementById('btn-add-folder');
 // === 全局播放列表状态 ===
 let playlist = []; // 存储 { target, name, key }
 let currentPlaylistIndex = -1;
-let playlistIndexBeforeSwitch = -1; // 最近一次切换前的播放索引（源解析失败时用于回滚）
+let lastLoadedPlaylistIndex = -1; // 最近一次“成功加载”的列表索引（源解析失败时回滚用它，而非乐观的切换前索引）
 let playlistView = 'list'; // 'list' | 'history'
 
 // === 全局状态 ===
@@ -188,6 +188,14 @@ function mediaExtOf(p) {
   return dot > sep ? p.substring(dot + 1).toLowerCase() : '';
 }
 
+// 取路径最后一段文件名 / 去掉扩展名的文件名（Windows/POSIX 分隔符都兼容）
+function baseNameOf(p) {
+  return String(p || '').split(/[\\/]/).pop();
+}
+function stemOf(p) {
+  return baseNameOf(p).replace(/\.[^.]+$/, '');
+}
+
 // 判断是否为音频扩展名（用于跳字幕查找等同步分支）
 function isAudioExt(p) {
   return mediaExtensions.audio.includes(mediaExtOf(p));
@@ -218,7 +226,9 @@ function initAudioPipeline() {
 
     // 2) 增益放大器：负责 100%~200% 的扩展音量
     gainNode = audioCtx.createGain();
-    gainNode.gain.value = 1.0;
+    // 初值直接对齐当前音量：若先设 1.0 再靠 setTargetAtTime 过渡，静音/低音量用户
+    // 首次播放会先以满音量响几十毫秒（爆音）。首次绑定不需要平滑过渡。
+    gainNode.gain.value = Math.max(0, Math.min(2.0, masterVolume));
 
     // 3.5) 频谱分析器（只读分流，不改变音质）：接在增益后、压缩前，
     //     可视化数据反映用户实际听到的（含增益效果）信号
@@ -363,10 +373,13 @@ function applyCoverGlow(imgEl) {
 // 切换进入音乐模式：显示效果层、铺设画布、隐藏音频无意义的按钮、异步加载封面
 async function enterMusicMode(filePath, displayName) {
   isMusicMode = true;
-  // 保底：频谱依赖 analyserNode（由音频增益管线创建）。正常路径下首帧后已惰性建好，
+  // 保底：频谱依赖 analyserNode（由音频增益管线创建）。正常路径下播放时已惰性建好，
   // 这里再确认一次，避免"管线尚未建立 → 频谱画不出来且不会自动重试"的死角。
-  if (!audioPipelineReady && initAudioPipeline()) applyMasterVolume();
+  ensureAudioPipeline();
   if (musicVisualizer) {
+    // 先清掉上一首封面染上的行内主色背景/光晕，新封面加载成功后再由 applyCoverGlow 写入
+    musicVisualizer.style.background = '';
+    musicVisualizer.style.removeProperty('--cover-glow');
     musicVisualizer.style.display = 'flex';
     setupSpectrumCanvas();
   }
@@ -408,11 +421,6 @@ async function enterMusicMode(filePath, displayName) {
   } else {
     if (musicCoverImg) musicCoverImg.style.display = 'none';
     if (musicCoverFallback) musicCoverFallback.style.display = 'flex';
-    // 无封面：恢复默认深色背景，避免残留上一首的环境光染色
-    if (musicVisualizer) {
-      musicVisualizer.style.background = '';
-      musicVisualizer.style.removeProperty('--cover-glow');
-    }
   }
 
   // 若正在播放，立即启动频谱动画（暂停状态等 play 事件再启动）
@@ -437,7 +445,9 @@ function applyMasterVolume() {
   masterVolume = clamped;
 
   if (audioPipelineReady && audioCtx && gainNode) {
-    if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+    // 暂停态下不唤醒已休眠的 AudioContext：暂停满 8 秒会 suspend 释放音频线程，
+    // 此时调音量只改增益参数即可；播放（play 事件）时才无条件 resume
+    if (audioCtx.state === 'suspended' && !video.paused) audioCtx.resume().catch(() => {});
     const now = audioCtx.currentTime;
     gainNode.gain.cancelScheduledValues(now);
     // 指数平滑过渡（约 10ms 趋近目标），防止瞬间拉高音量产生“啪”的爆音
@@ -458,9 +468,34 @@ function applyMasterVolume() {
   }
 }
 
+// 首次播放/调音量时再建立音频增益管线。启动阶段不创建 AudioContext（实测会卡 80~90ms），
+// 建好后立刻重跑 applyMasterVolume，让存档里 >100% 的增益档位生效。
+function ensureAudioPipeline() {
+  if (audioPipelineReady) return true;
+  if (!initAudioPipeline()) return false;
+  applyMasterVolume();
+  if (video.paused) scheduleAudioSuspend(); // 暂停态首次调音量建管线后，同样 8 秒后自动挂起
+  return true;
+}
+
+// 暂停满 8 秒后自动挂起音频上下文释放硬件线程（重复调用会重置计时）
+function scheduleAudioSuspend() {
+  if (audioCtxIdleTimer) { clearTimeout(audioCtxIdleTimer); audioCtxIdleTimer = null; }
+  if (!audioCtx || !video.paused || audioCtx.state !== 'running' || typeof audioCtx.suspend !== 'function') return;
+  audioCtxIdleTimer = setTimeout(() => {
+    audioCtxIdleTimer = null;
+    if (video.paused && audioCtx && audioCtx.state === 'running') audioCtx.suspend().catch(() => {});
+  }, 8000);
+}
+
 const HISTORY_KEY = 'bb_player_history';
 const SETTINGS_KEY = 'bb_player_settings';
 const HISTORY_MAX = 200;
+// 跨窗口历史变更回执：另一窗口清空/删除历史时写入，本窗口在下一次打卡前检测到就压制当前片，
+// 避免"另一个窗口清空历史后，本窗口 5 秒打卡又把正在播的那条写回去"。
+const HISTORY_TOMBSTONE_KEY = 'bb_player_history_tombstone';
+let historyTombstoneSeen = '';
+try { historyTombstoneSeen = localStorage.getItem(HISTORY_TOMBSTONE_KEY) || ''; } catch (e) { /* 忽略读取失败 */ }
 
 function formatTime(seconds) {
   if (!Number.isFinite(seconds) || seconds < 0) return '00:00'; // Infinity（无时长媒体）与 NaN 一并兜底，避免 "Infinity:NaN:NaN"
@@ -520,24 +555,60 @@ function saveHistoryEntry(pathKey, time) {
   }
 }
 
+// 写入历史变更回执（path 为空串代表清空全部；否则为被删除的单条路径）
+function writeHistoryTombstone(pathKey) {
+  try { localStorage.setItem(HISTORY_TOMBSTONE_KEY, JSON.stringify({ path: pathKey || '', ts: Date.now() })); } catch (e) { /* 忽略 */ }
+}
+
+// 读取其他窗口写入的历史变更回执：若正在播的那条被清空/删除，压制本窗口打卡
+function syncHistoryTombstone() {
+  let raw = '';
+  try { raw = localStorage.getItem(HISTORY_TOMBSTONE_KEY) || ''; } catch (e) { return; }
+  if (!raw || raw === historyTombstoneSeen) return;
+  historyTombstoneSeen = raw;
+  try {
+    const t = JSON.parse(raw);
+    if (currentFilePath && (!t.path || t.path === currentFilePath)) {
+      historySuppressedKey = currentFilePath;
+    }
+  } catch (e) { /* 坏数据忽略 */ }
+}
+
 // === 用户设置持久化（音量/倍速/字幕样式/播放模式） ===
 let persistSettingsTimer = null;
+let persistedSettingsSnapshot = null;
 
+function currentSettingsSnapshot() {
+  return {
+    volume: masterVolume,
+    speed: currentSpeed,
+    subtitleOffset,
+    subtitleFontSize: currentSubtitleFontSize,
+    subtitleVisible: isSubtitleVisible,
+    playMode,
+    appearance: isLightTheme() ? 'light' : 'dark'
+  };
+}
+
+// 只合并本窗口真正改动过的字段：多窗口同时改设置时，不再用本窗口的旧快照整对象覆盖别窗口的改动
 function persistSettings() {
   if (persistSettingsTimer) {
     clearTimeout(persistSettingsTimer);
     persistSettingsTimer = null;
   }
   try {
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify({
-      volume: masterVolume,
-      speed: currentSpeed,
-      subtitleOffset,
-      subtitleFontSize: currentSubtitleFontSize,
-      subtitleVisible: isSubtitleVisible,
-      playMode,
-      appearance: isLightTheme() ? 'light' : 'dark'
-    }));
+    const current = currentSettingsSnapshot();
+    const base = persistedSettingsSnapshot || current;
+    const changed = {};
+    for (const key of Object.keys(current)) {
+      if (current[key] !== base[key]) changed[key] = current[key];
+    }
+    let stored = {};
+    try { stored = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'); } catch (e) { stored = {}; }
+    if (!stored || typeof stored !== 'object' || Array.isArray(stored)) stored = {};
+    Object.assign(stored, changed);
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(stored));
+    persistedSettingsSnapshot = current;
   } catch (e) {
     // 忽略写入失败
   }
@@ -564,7 +635,7 @@ const MOON_ICON = '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>';
   try {
     // 音频增益管线刻意不在这里同步建立：new AudioContext() 需要初始化音频输出设备与音频线程，
     // 而本文件是 body 末尾的同步脚本，任何同步耗时都会把首帧（进而窗口内容）一起往后推。
-    // 改为首帧之后惰性建立（见下方 scheduleAudioPipelineInit），建好后立刻重跑音量应用补齐增益。
+    // 改为首次播放/调音量时再由 ensureAudioPipeline 惰性建立（启动期完全不创建 AudioContext）。
     const s = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}');
     // 音量范围 0~200%：旧存档只有 0~1，直接兼容；非法值或损坏数据钳制回安全范围
     if (typeof s.volume === 'number' && isFinite(s.volume)) masterVolume = Math.max(0, Math.min(2, s.volume));
@@ -600,17 +671,8 @@ const MOON_ICON = '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>';
   }
 })();
 
-// 首帧之后再建立音频增益管线（浏览器空闲回调优先，退回双 rAF），避免 AudioContext 挡住首帧。
-// initAudioPipeline 本身幂等（同一个 video 的音源只允许绑定一次）；建立成功后重跑 applyMasterVolume，
-// 让恢复出来的 >100% 增益档位立即生效（建管线之前音量只能走原生 0~100%）。
-function scheduleAudioPipelineInit() {
-  const run = () => {
-    if (initAudioPipeline()) applyMasterVolume();
-  };
-  if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 1500 });
-  else requestAnimationFrame(() => requestAnimationFrame(run));
-}
-scheduleAudioPipelineInit();
+// 记录启动恢复后的设置基线：persistSettings 只写入之后真正改动过的字段（多窗口互不覆盖）
+persistedSettingsSnapshot = currentSettingsSnapshot();
 
 // 全局保存创出的 Blob URL，方便垃圾回收释放
 let currentBlobUrl = null;
@@ -662,15 +724,22 @@ async function loadAndPlayVideo(filePathOrFile) {
   let targetSrc = '';
   let fileName = '';
   let fullPath = '';
-  hasRealPath = false;
+  // 新片是否具有物理路径先记在局部变量里：若 prepareMedia 失败回滚，绝不能把正在播
+  // 的旧片 hasRealPath 冲成 false（否则旧片的历史打卡与运行时兜底都会静默失效）
+  let resolvedHasRealPath = false;
 
   if (typeof filePathOrFile === 'string') {
     fullPath = filePathOrFile;
-    fileName = filePathOrFile.split(/[\\/]/).pop();
-    hasRealPath = true;
+    fileName = baseNameOf(filePathOrFile);
+    resolvedHasRealPath = true;
     // 经兼容层取播放地址：原生格式原样返回；内核打不开的格式会先转换好再返回产物地址。
     // 注意 fullPath 始终是"原始文件"——标题/历史/续播/同名字幕都靠它，绝不能换成临时产物路径。
-    targetSrc = await window.electronAPI.prepareMedia(fullPath);
+    try {
+      targetSrc = await window.electronAPI.prepareMedia(fullPath);
+    } catch (err) {
+      console.warn('获取播放地址失败:', err);
+      targetSrc = '';
+    }
   } else if (filePathOrFile instanceof File) {
     fileName = filePathOrFile.name;
     // 从原生 API 提取物理路径（失败时返回空串，走 Blob 播放）
@@ -678,8 +747,13 @@ async function loadAndPlayVideo(filePathOrFile) {
 
     if (extractedPath) {
       fullPath = extractedPath;
-      hasRealPath = true;
-      targetSrc = await window.electronAPI.prepareMedia(extractedPath);
+      resolvedHasRealPath = true;
+      try {
+        targetSrc = await window.electronAPI.prepareMedia(extractedPath);
+      } catch (err) {
+        console.warn('获取播放地址失败:', err);
+        targetSrc = '';
+      }
     } else {
       // 降级双保险：URL.createObjectURL(file) 内存直接播放（无物理路径，不记历史）
       revokeCurrentBlobUrl();
@@ -694,13 +768,17 @@ async function loadAndPlayVideo(filePathOrFile) {
 
   // 每个文件"每次播放"允许运行时兜底一次（上次兜底过≠这次也不行；
   // 而且已经转好的产物会被主进程直接复用，不会重复劳动）
-  if (hasRealPath && fullPath) convertFallbackTried.delete(fullPath);
+  if (resolvedHasRealPath && fullPath) convertFallbackTried.delete(fullPath);
 
   if (!targetSrc) {
     // 源解析失败（文件已被删除 / 扩展名不受支持 / 转换失败等）：本次切换其实没有真正发生，
-    // 把列表索引与高亮回滚到切换前的条目，避免"高亮指着 A、实际还在播 B"的错位状态
-    currentPlaylistIndex = playlistIndexBeforeSwitch;
+    // 把列表索引与高亮回滚到“最近一次成功加载”的条目（不能回滚到乐观切换前索引：
+    // 快速连点 A→B→C 时 B 从未加载成功，回滚到 B 会让高亮指向没在播的条目），
+    // 避免"高亮指着 B、实际还在播 A"的错位状态
+    currentPlaylistIndex = lastLoadedPlaylistIndex;
     renderPlaylist();
+    // 旧片仍在播：入口处已清掉它的静音兜底定时器，回滚时重新排上，避免旧片静音问题被吞掉
+    if (isVideoLoaded && currentFilePath && !video.paused) scheduleAudioCheck();
     // 转换失败时用它报出的具体原因（缺 ffmpeg / 磁盘不足 / 文件损坏），别用笼统的"无法解析媒体源"。
     // 必须核对路径：失败原因可能来自上一条视频，错报会把人带偏。
     const sameFile = lastConvertError && lastConvertError.path &&
@@ -715,11 +793,17 @@ async function loadAndPlayVideo(filePathOrFile) {
   }
   lastConvertError = null;   // 成功加载，清掉上一次的转换失败原因
 
+  // 记住最近一次成功加载的列表索引，供后续切换失败时回滚
+  if (currentPlaylistIndex >= 0 && currentPlaylistIndex < playlist.length) {
+    lastLoadedPlaylistIndex = currentPlaylistIndex;
+  }
+
   // 若目标不是新创建的 Blob，释放旧的 Blob 资源
   if (targetSrc !== currentBlobUrl) {
     revokeCurrentBlobUrl();
   }
 
+  hasRealPath = resolvedHasRealPath;
   currentFilePath = fullPath;
   historySuppressedKey = null; // 换了片子，历史记录恢复常态
   if (videoTitleEl) videoTitleEl.textContent = fileName;
@@ -750,6 +834,8 @@ async function loadAndPlayVideo(filePathOrFile) {
   isVideoLoaded = true;
 
   // 尝试自动播放（带令牌校验：快速连播时旧视频的异步回调不覆盖新视频的播放状态 UI）
+  // 首次播放前先建好音频增益管线：(1) 不在启动期建 AudioContext；(2) 避免开头几毫秒按原生音量出声
+  ensureAudioPipeline();
   video.play().then(() => {
     if (seq !== loadSequence) return;
     // 播放成功但用户已手动暂停（如播放中立刻按了暂停）：以元素实际状态为准
@@ -882,6 +968,7 @@ let historySuppressedKey = null;
 // 自动打卡记录播放进度（暂停或进度未变时跳过，避免无谓的解析/排序/写盘）
 let lastSavedProgressSec = -1;
 function saveCurrentProgress() {
+  syncHistoryTombstone(); // 另一窗口若刚清空/删除历史，先同步回执再决定是否打卡
   if (!currentFilePath || !hasRealPath) return;
   if (historySuppressedKey === currentFilePath) return;
   if (video.paused || !video.duration || video.currentTime < 3) return;
@@ -967,21 +1054,22 @@ if (btnNewWindow) {
 
 // === 强力全域拖拽播放支持 (丢入软件任意区域均能识别播放) ===
 
-// 随视频一起拖入的字幕登记处：{ forVideo, text }。
+// 随视频一起拖入的字幕登记处：videoKey → text（多条混拖互不覆盖）。
 // 视频 URL 转换与字幕文件解码都是异步的，先后顺序不定，
 // 因此双方完成后各自查登记表，谁后到谁触发应用（事件驱动，避免轮询与竞态）
-let pendingDropSubtitle = null;
+const pendingDropSubtitles = new Map();
 // 已被用户手动拖入的字幕所对应的视频路径：同名字幕自动加载不得把它覆盖掉（手动优先）
 let manualSubtitleFor = null;
 
 // 尝试应用登记中的字幕：仅当字幕文本已解码且当前播放的正是配套视频时生效
 function tryApplyPendingDropSubtitle() {
-  if (!pendingDropSubtitle || !pendingDropSubtitle.text) return;
-  if (currentFilePath !== pendingDropSubtitle.forVideo) return;
-  manualSubtitleFor = pendingDropSubtitle.forVideo; // 手动拖入优先：此后同名自动加载一律跳过
-  parseAndApplySubtitle(pendingDropSubtitle.text);
+  if (!currentFilePath) return;
+  const text = pendingDropSubtitles.get(currentFilePath);
+  if (!text) return;
+  pendingDropSubtitles.delete(currentFilePath);
+  manualSubtitleFor = currentFilePath; // 手动拖入优先：此后同名自动加载一律跳过
+  parseAndApplySubtitle(text);
   showToast('已加载拖入的字幕');
-  pendingDropSubtitle = null;
 }
 
 // 拖入字幕文件：读 ArrayBuffer 后交主进程按编码嗅探解码（与 readText 路径共用同一实现），避免 GBK 字幕按 UTF-8 读出乱码
@@ -989,12 +1077,18 @@ function loadDraggedSubtitle(file, forVideoKey) {
   // 纯拖字幕路径在解码后才应用到"当前"画面，而两次 await 之间用户可能已换片。
   // 入口记下发起时的视频，应用前核对；混拖路径由 tryApplyPendingDropSubtitle 按登记路径核对，无需重复。
   const startVideoPath = forVideoKey ? null : currentFilePath;
+  if (!forVideoKey && !startVideoPath) {
+    // 空播放器时拖入字幕：没有视频可挂，不能把字幕渲染到空状态上
+    showToast('当前没有正在播放的视频，无法加载字幕');
+    return;
+  }
   file.arrayBuffer().then((buf) => {
     return window.electronAPI.decodeSubtitleBuffer(buf).then((text) => {
       if (forVideoKey) {
         // 与视频混拖：登记后由 tryApplyPendingDropSubtitle 择机应用。
-        // 无条件覆盖旧登记：旧登记未被应用说明配套视频已被切走或字幕损坏，已无保留价值
-        pendingDropSubtitle = { forVideo: forVideoKey, text };
+        // 每条视频各登记一条：连续混拖多组「视频+字幕」时，先前的字幕不会被后来的覆盖
+        if (text) pendingDropSubtitles.set(forVideoKey, text);
+        else showToast('读取字幕文件失败');
         tryApplyPendingDropSubtitle();
       } else if (text && startVideoPath === currentFilePath) {
         // 仅拖字幕：解码期间没换片才应用（换了就丢弃，绝不挂到新视频上）
@@ -1070,7 +1164,7 @@ function addFilesToPlaylist(fileList) {
     let key = '';
     let target = fileOrPath;
     if (typeof fileOrPath === 'string') {
-      name = fileOrPath.split(/[\\/]/).pop();
+      name = baseNameOf(fileOrPath);
       key = fileOrPath; // 用完整路径去重，同名不同路径不再误判
     } else if (fileOrPath instanceof File) {
       name = fileOrPath.name;
@@ -1130,6 +1224,7 @@ function renderPlaylist() {
     if (firstChild && firstChild.classList && firstChild.classList.contains('playlist-item')
         && firstChild.dataset.index !== undefined) {
       appendPlaylistItems(existingCount);
+      syncPlaylistActiveIndicator(); // 回滚高亮等场景下高亮必须跟着 currentPlaylistIndex 走
       syncPlaylistPauseIndicator(); // 追加后重挂起停状态（新条目无标记，老条目已带）
       return;
     }
@@ -1138,6 +1233,7 @@ function renderPlaylist() {
   // 全量重建（清空/删除/初始化/占位符残留）：DocumentFragment 批量构建后一次性挂载
   playlistItemsContainer.innerHTML = '';
   appendPlaylistItems(0);
+  syncPlaylistActiveIndicator();
   syncPlaylistPauseIndicator(); // 重建后重挂均衡器起停状态（新条目上没有任何标记）
 }
 
@@ -1205,7 +1301,7 @@ if (playlistItemsContainer) {
       } else {
         togglePlaylistView();
         if (!playlist.some(item => item.key === filePath)) {
-          playlist.push({ target: filePath, name: filePath.split(/[\\/]/).pop(), key: filePath });
+          playlist.push({ target: filePath, name: baseNameOf(filePath), key: filePath });
         }
         playPlaylistItem(playlist.findIndex(item => item.key === filePath));
       }
@@ -1245,6 +1341,7 @@ function deleteHistoryEntry(pathKey) {
     // 正在播的这一条还要"抑制打卡"：否则 5 秒定时保存会立刻把它写回历史，删除变成假成功
     if (pathKey === currentFilePath) historySuppressedKey = pathKey;
     localStorage.setItem(HISTORY_KEY, JSON.stringify(history));
+    writeHistoryTombstone(pathKey); // 通知其他窗口：这一条已被删除，别再打卡写回
     showToast('已删除该条观看历史');
   } catch (e) {
     console.error('删除历史失败:', e);
@@ -1273,7 +1370,7 @@ function renderHistoryView() {
 
     const nameSpan = document.createElement('span');
     nameSpan.className = 'item-name';
-    nameSpan.textContent = filePath.split(/[\\/]/).pop();
+    nameSpan.textContent = baseNameOf(filePath);
     nameSpan.title = filePath;
 
     const timeSpan = document.createElement('span');
@@ -1298,6 +1395,7 @@ function renderHistoryView() {
 function togglePlaylistView() {
   playlistView = playlistView === 'list' ? 'history' : 'list';
   if (historyViewBtn) historyViewBtn.classList.toggle('active', playlistView === 'history');
+  if (playlistClearBtn) playlistClearBtn.title = playlistView === 'history' ? '清空观看历史' : '清空播放列表';
   if (playlistView === 'history') {
     renderHistoryView();
   } else {
@@ -1317,9 +1415,12 @@ function resetPlayerToEmpty() {
   clearAutoNextTimer(); // 挂起的"1秒后自动切集"必须作废，防止清空后误播新加入的视频
   loadSequence++; // 作废所有挂起的异步加载：await prepareMedia（取播放地址，可能含转码）期间清空播放器，旧调用不得回填（防止"清空后旧视频复活"）
   currentPlaylistIndex = -1;
+  lastLoadedPlaylistIndex = -1;
   hasRealPath = false;
   currentFilePath = '';
   currentSubtitleData = [];
+  pendingDropSubtitles.clear(); // 清空后旧的混拖字幕登记失效，防止以后重开同名文件被很久以前的字幕顶上来
+  manualSubtitleFor = null;
   pendingResumeTime = 0;
   lastSavedProgressSec = -1;
   failedPlaylistKeys.clear(); // 播放器清空即解除全部"播放失败"拉黑（列表已不存在，标记失去意义）
@@ -1346,7 +1447,10 @@ function resetPlayerToEmpty() {
   if (durationEl) durationEl.textContent = '00:00';
   if (progressContainer) progressContainer.style.setProperty('--progress', '0%');
   clearTitlebarIdleTimer();
+  if (controlsIdleTimer) { clearTimeout(controlsIdleTimer); controlsIdleTimer = null; }
+  closeAllMenus();
   if (titleBar) titleBar.classList.remove('hide');
+  if (controlBar) controlBar.classList.remove('hide');
   updatePlayPauseUI(false); // 复位播放/暂停图标（清空时可能正处于播放中）
 }
 
@@ -1358,6 +1462,7 @@ if (playlistClearBtn) {
       try {
         localStorage.removeItem(HISTORY_KEY);
         historySuppressedKey = currentFilePath || null; // 正在播的这条不再被定时打卡写回
+        writeHistoryTombstone(''); // 通知其他窗口：历史已清空，别再打卡写回
         renderHistoryView();
         showToast('观看历史已清空');
       } catch (err) {
@@ -1386,14 +1491,17 @@ function randomIndexExcluding(excludeIdx) {
 function playPlaylistItem(index) {
   clearAutoNextTimer();
   if (index < 0 || index >= playlist.length) return;
-  const prevIndex = currentPlaylistIndex;
-  playlistIndexBeforeSwitch = prevIndex;
   currentPlaylistIndex = index;
   // 列表 DOM 与数据同步时仅移动高亮条目，避免整列表重建（不同步则退回全量渲染）
   const items = playlistItemsContainer ? playlistItemsContainer.children : [];
-  if (playlistView === 'list' && items.length === playlist.length) {
-    if (prevIndex >= 0 && items[prevIndex]) items[prevIndex].classList.remove('active');
-    if (items[index]) items[index].classList.add('active');
+  const firstItem = items[0];
+  // 必须确认现有首节点是真正的列表条目：空列表占位 div（.playlist-empty）也会占 1 个 children，
+  // 若只比数量，历史列表点第一条时「空占位」+「新列表长度 1」会误判同步，给占位 div 挂上 active 而不重建。
+  const domSynced = playlistView === 'list' && items.length === playlist.length
+    && firstItem && firstItem.classList && firstItem.classList.contains('playlist-item')
+    && firstItem.dataset.index !== undefined;
+  if (domSynced) {
+    syncPlaylistActiveIndicator();
     syncPlaylistPauseIndicator(); // 轻量高亮路径不重建 DOM，起停状态要跟着挪到新条目
   } else {
     renderPlaylist();
@@ -1405,6 +1513,9 @@ function removePlaylistItem(index) {
   clearAutoNextTimer();
   const removed = playlist[index];
   playlist.splice(index, 1);
+  // 已加载索引随 splice 调整；删掉的正是当前已加载项时清空（失败回滚不应指向移位的别的条目）
+  if (lastLoadedPlaylistIndex === index) lastLoadedPlaylistIndex = -1;
+  else if (lastLoadedPlaylistIndex > index) lastLoadedPlaylistIndex--;
   // 同步解除该条目的"播放失败"拉黑标记：删掉失败项再重新添加同名文件时应可正常播放
   if (removed) failedPlaylistKeys.delete(removed.key);
   if (currentPlaylistIndex === index) {
@@ -1497,6 +1608,18 @@ if (playlistBtn && playlistPanel) {
   });
 }
 
+// 按 currentPlaylistIndex 同步列表条目的 active 高亮（回滚/索引变动后保证高亮与真实播放项一致）。
+// 只认证 .playlist-item 且带 dataset.index 的列表条目，历史视图条目不会被误标。
+function syncPlaylistActiveIndicator() {
+  if (!playlistItemsContainer) return;
+  const items = playlistItemsContainer.children;
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (!item || !item.classList || item.dataset.index === undefined) continue;
+    item.classList.toggle('active', Number(item.dataset.index) === currentPlaylistIndex);
+  }
+}
+
 // 均衡器"播放中跳动 / 暂停静止"指示：只作用于当前正在播放的那一条。
 // 列表重建（renderPlaylist）与切换条目（playPlaylistItem 轻量高亮路径）后都要重挂，
 // 否则重建出来的新条目上没有任何 is-paused 标记，暂停时均衡器依旧在空转。
@@ -1535,8 +1658,9 @@ function updatePlayPauseUI(isPlaying) {
 }
 
 function togglePlayPause() {
-  if (!video.src || !isVideoLoaded) return;
+  if (!isVideoLoaded) return;
   if (video.paused) {
+    ensureAudioPipeline();
     video.play().then(() => {
       updatePlayPauseUI(true);
     }).catch((err) => {
@@ -1597,6 +1721,17 @@ function bindWindowDrag(el, { onPointerDown, onPointerUp } = {}) {
 
     const onUp = () => {
       cleanup();
+      if (dragging) {
+        // 拖拽结束后浏览器仍会补发 click / dblclick：捕获阶段一次性吞掉，
+        // 防止连续拖两次标题栏/画面被误判成双击最大化或全屏
+        const swallow = (ev) => { ev.stopPropagation(); ev.preventDefault(); };
+        window.addEventListener('click', swallow, true);
+        window.addEventListener('dblclick', swallow, true);
+        setTimeout(() => {
+          window.removeEventListener('click', swallow, true);
+          window.removeEventListener('dblclick', swallow, true);
+        }, 120);
+      }
       if (onPointerUp) onPointerUp(dragging);
     };
 
@@ -1694,7 +1829,6 @@ async function tryConvertFallback(tier) {
   if (convertFallbackTried.has(currentFilePath)) return;
   // 只对本软件支持的媒体扩展名兜底（避免对奇怪输入弹"正在重新编码"却什么也不做）
   if (!mediaExtensions.all.includes(mediaExtOf(currentFilePath))) return;
-  if (typeof window.electronAPI.prepareMedia !== 'function') return;
 
   // 记下"这次是为哪个文件、哪次加载"，await 回来必须核对：
   // 转换可能等几分钟，期间用户完全可能已经切到别的片子或清空了播放器。
@@ -1740,14 +1874,14 @@ function scheduleNoPictureCheck() {
     const myFile = currentFilePath;
     const mySeq = loadSequence;
     const asMusic = () => {
-      const displayName = myFile.split(/[\\/]/).pop().replace(/\.[^.]+$/, '') || '';
-      enterMusicMode(myFile, displayName);
+      enterMusicMode(myFile, stemOf(myFile) || '');
     };
     if (isAudioExt(myFile)) { asMusic(); return; }
 
     const info = await window.electronAPI.probeMedia(myFile).catch(() => null);
     if (myFile !== currentFilePath || mySeq !== loadSequence) return;   // 期间换片了
-    if (info && info.video === null) { asMusic(); return; }             // 根本没有视频轨 → 当音乐放
+    if (!info) return;                                                  // 探测失败无结论：交给 loadeddata 自愈，别误判去重编码
+    if (info.video === null) { asMusic(); return; }                     // 根本没有视频轨 → 当音乐放
     tryConvertFallback('transcode');
   }, 1200);
 }
@@ -1804,9 +1938,7 @@ video.addEventListener('loadedmetadata', () => {
   // 也可能是极少数容器此刻还没给出尺寸（所以延后 1.2 秒再确认一次）。
   if (!video.videoWidth && !video.videoHeight) {
     if (isAudioExt(currentFilePath)) {
-      const displayName = currentFilePath
-        ? currentFilePath.split(/[\\/]/).pop().replace(/\.[^.]+$/, '') || ''
-        : '';
+      const displayName = currentFilePath ? (stemOf(currentFilePath) || '') : '';
       enterMusicMode(currentFilePath, displayName);
     } else {
       scheduleNoPictureCheck();
@@ -1836,9 +1968,11 @@ video.addEventListener('play', () => {
   // 手动重播（播完 1 秒窗口内点播放/按空格/单击画面）时作废挂起的自动切集，
   // 防止用户刚手动重播就被定时器强切下一集；自动切集自身的 play 也走这里，属幂等清理
   clearAutoNextTimer();
-  // AudioContext 挂起兜底：自动播放策略收紧/长时间挂起后，每次播放都尝试唤醒音频上下文，否则会无声且无提示
+  // 首次播放时才建立音频增益管线（不在启动期创建 AudioContext）；之后每次播放都无条件唤醒
+  // 音频上下文（对 running 上下文是安全 no-op，可兜住"8 秒 suspend 还没落地时用户点了播放"的竞态）
   if (audioCtxIdleTimer) { clearTimeout(audioCtxIdleTimer); audioCtxIdleTimer = null; }
-  if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+  ensureAudioPipeline();
+  if (audioCtx && audioCtx.state !== 'closed') audioCtx.resume().catch(() => {});
   if (isMusicMode && !musicAnimFrame) drawSpectrumFrame();
   // 播放刚开始就把"没在用的"控制栏收起来：其毛玻璃在视频播放期每帧都要重算，是 GPU 主要开销。
   // 鼠标若正停在底部感应区则不动它（hideControlsIfUnused 内部判断）。
@@ -1847,13 +1981,7 @@ video.addEventListener('play', () => {
 video.addEventListener('pause', () => {
   updatePlayPauseUI(false);
   if (musicAnimFrame) { cancelAnimationFrame(musicAnimFrame); musicAnimFrame = null; }
-  if (audioCtx && audioCtx.state === 'running' && typeof audioCtx.suspend === 'function') {
-    if (audioCtxIdleTimer) clearTimeout(audioCtxIdleTimer);
-    audioCtxIdleTimer = setTimeout(() => {
-      audioCtxIdleTimer = null;
-      if (video.paused && audioCtx && audioCtx.state === 'running') audioCtx.suspend().catch(() => {});
-    }, 8000);
-  }
+  scheduleAudioSuspend();
 });
 
 // 视频加载失败提示（损坏文件 / 不支持的格式）
@@ -1861,6 +1989,7 @@ video.addEventListener('error', () => {
   updatePlayPauseUI(false);
   // 主动清空播放器(src='' + load())也会触发 error，此时不提示
   if (!isVideoLoaded) return;
+  isVideoLoaded = false; // 当前片已加载失败：后续拖入新文件应按“空播放器”立即开播，而不是只入列不响应
   exitMusicMode(); // 文件加载失败：撤掉残留的音乐界面（若上一首是纯音频），等下一个文件 loadedmetadata 再重建
   const ext = mediaExtOf(currentFilePath);
   showToast(`播放失败：系统无法解码该文件 (${ext || '未知的编码类型'})`);
@@ -1875,6 +2004,8 @@ video.addEventListener('error', () => {
     }
     if (autoNextTimer) clearTimeout(autoNextTimer);
     autoNextTimer = setTimeout(() => {
+      // 这 1.5 秒内用户改成单个循环：与 ended 分支一致，不该再自动切走
+      if (playMode === 'single-loop') return;
       const startIdx = (currentPlaylistIndex + 1) % playlist.length;
       let idx = startIdx;
       do {
@@ -1976,7 +2107,9 @@ function updateVolume(val, deferSave = false) {
   // 支持 0~2（0%~200%）：0~1 原生音量区，1~2 由增益放大器扩展；
   // 钳制统一由 applyMasterVolume 负责（它本身就是唯一的音量应用出口）
   masterVolume = parseFloat(val) || 0;
+  ensureAudioPipeline(); // 首次调音量时惰性建立（启动阶段不创建 AudioContext）
   applyMasterVolume();
+  if (video.paused) scheduleAudioSuspend(); // 暂停态调音量不唤醒音频线程；若刚建管线则 8 秒后休眠
   if (deferSave) schedulePersistSettings();
   else persistSettings();
 }
@@ -2248,11 +2381,16 @@ if (loadSubBtn) {
   loadSubBtn.addEventListener('click', async (e) => {
     e.stopPropagation();
     if (subtitleMenu) subtitleMenu.classList.remove('show');
+    if (!currentFilePath) {
+      showToast('当前没有正在播放的视频，无法加载字幕');
+      return;
+    }
+    // 在对话框弹出前就锁定目标视频：对话框打开期间若播完自动切集，旧字幕不能挂到新片上
+    const targetVideo = currentFilePath;
     try {
       const filePath = await window.electronAPI.openSubtitleDialog();
       if (filePath) {
         // 带令牌：对话框/读取期间切了视频则丢弃旧字幕，避免覆盖到新视频上
-        const targetVideo = currentFilePath;
         const ok = await loadSubtitleFromPath(filePath, targetVideo);
         // 选中成功即登记"手动优先"：此后同名字幕的自动加载不得把它顶掉
         if (ok) manualSubtitleFor = targetVideo;
@@ -2413,7 +2551,7 @@ if (rotateBtn) {
   rotateBtn.addEventListener('click', (e) => {
     currentRotation = (currentRotation + 90) % 360;
     applyVideoLayout();
-    // 旋转态 UI 指示：高亮按钮 + 动态 title（与 screenshotBtn 一致，不阻止冒泡以重置控制条计时器）
+    // 旋转态 UI 指示：高亮按钮 + 动态 title
     if (currentRotation > 0) {
       rotateBtn.classList.add('active');
       rotateBtn.title = `当前顺时针旋转 ${currentRotation}°（点击继续旋转）`;
@@ -2547,7 +2685,7 @@ window.addEventListener('keydown', (e) => {
       break;
     case 'ArrowLeft':
       e.preventDefault();
-      if (video.src) video.currentTime = Math.max(0, video.currentTime - 5);
+      if (hasSeekableDuration()) video.currentTime = Math.max(0, video.currentTime - 5);
       break;
     case 'ArrowRight':
       e.preventDefault();
@@ -2652,9 +2790,8 @@ function clearTitlebarIdleTimer() {
 // 立即收起标题栏
 function hideTitleBarNow() {
   clearTitlebarIdleTimer();
-  // 悬停守卫：标题栏是 app-region:drag 区，OS 会吞掉其上的 mousemove，
-  // 鼠标停放在标题栏上时 JS 收不到事件，3 秒兜底计时会误触发隐藏；
-  // :hover 是样式级命中检测，不受 drag 吞事件影响，用它确认真实悬停才允许收起
+  // 悬停守卫：拖拽/移动窗口期间鼠标事件可能丢失，标题栏上的 3 秒兜底计时会误触发隐藏；
+  // :hover 是样式级命中检测，不受拖拽期间事件丢失影响，用它确认真实悬停才允许收起
   if (titleBar && titleBar.matches(':hover')) return;
   if (titleBar) titleBar.classList.add('hide');
 }
@@ -2752,9 +2889,11 @@ if (videoContainer) {
       hideControlsNow();
     }
   });
-  // 点击画面唤出标题栏；播放列表等非画面交互区的点击不参与，避免列表操作时 UI 跳动
+  // 点击画面唤出标题栏；控制条/标题栏/播放列表/空状态等交互区的点击不参与，避免 UI 闪动
   videoContainer.addEventListener('click', (e) => {
-    if (e.target.closest('#playlist-panel')) return;
+    if (e.target.closest('#controls-overlay') || e.target.closest('#titlebar') ||
+        e.target.closest('#playlist-panel') || e.target.closest('#resume-toast') ||
+        e.target.closest('#empty-state') || e.target.closest('#global-toast')) return;
     showTitleBar();
   });
 }

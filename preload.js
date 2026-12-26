@@ -71,7 +71,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 转换失败原因（用于给出明确提示，而不是"点了没反应"）
   onConvertFailed: makeIdempotentSubscriber('media:convert-failed'),
 
-  // 查找音频文件同目录的封面图（cover.jpg/folder.jpg/同名图片），返回 file:// URL 或 null
+  // 查找音频文件同目录的封面图（cover.jpg/folder.jpg/同名图片），命中返回 data: URL（超大图回退 file:// URL）或 null
   findCover: (filePath) => ipcRenderer.invoke('file:findCover', filePath),
 
   // 在独立新窗口播放指定视频（多视频同时播放）

@@ -7,13 +7,11 @@ const path = require('path');
 const assert = require('assert');
 const exts = require('./shared-video-exts');
 
-// 1) 结构自洽：三层清单相加 = 全部，且三层之间不得重复
+// 1) 结构自洽：三层清单相加 = 全部（成员与顺序严格一致），且三层之间不得重复
 const groups = { video: exts.video, convertibleVideo: exts.convertibleVideo, audio: exts.audio };
 assert.ok(Array.isArray(exts.convertibleVideo) && exts.convertibleVideo.length > 0, 'convertibleVideo 必须存在');
-assert.ok(
-  exts.video.length + exts.convertibleVideo.length + exts.audio.length === exts.all.length,
-  'video + convertibleVideo + audio 必须等于 all'
-);
+assert.deepStrictEqual(exts.all, [...exts.video, ...exts.convertibleVideo, ...exts.audio],
+  'all 必须严格等于 video + convertibleVideo + audio（成员与顺序都一致）');
 const seen = new Set();
 for (const [group, list] of Object.entries(groups)) {
   for (const e of list) {
@@ -24,6 +22,11 @@ for (const [group, list] of Object.entries(groups)) {
 // nativeAll 是 converter 的"内核直接可播"快速通道依据（video + audio），必须是两者之和
 assert.deepStrictEqual(exts.nativeAll, [...exts.video, ...exts.audio],
   'nativeAll 必须严格等于 video + audio（converter 的快速通道完全依赖它）');
+// 字幕扩展名清单同样要非空、无重复、不带点
+const subtitleExts = require('./shared-subtitle-exts');
+assert.ok(Array.isArray(subtitleExts) && subtitleExts.length > 0, 'shared-subtitle-exts 必须是非空数组');
+assert.ok(new Set(subtitleExts).size === subtitleExts.length, '字幕扩展名不得重复');
+assert.ok(subtitleExts.every(e => typeof e === 'string' && e && !e.startsWith('.')), '字幕扩展名必须是不带点的小写字符串');
 
 // 2) 与 package.json 的 fileAssociations 对账（成员一致即可，不看顺序）
 const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));

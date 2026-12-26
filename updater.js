@@ -86,7 +86,7 @@ async function checkForUpdates(win) {
 
     const parent = win && !win.isDestroyed() ? win : undefined;
     const portableFile = process.env.PORTABLE_EXECUTABLE_FILE;
-    const { response } = await dialog.showMessageBox(parent, {
+    const msgOpts = {
       type: 'info',
       title: '发现新版本',
       message: `发现新版本 ${release.tag_name}`,
@@ -97,7 +97,11 @@ async function checkForUpdates(win) {
       defaultId: 0,
       cancelId: 1,
       noLink: true
-    });
+    };
+    // 无父窗口时不能传显式 undefined 给双参重载，改为单参调用
+    const { response } = parent
+      ? await dialog.showMessageBox(parent, msgOpts)
+      : await dialog.showMessageBox(msgOpts);
     if (response !== 0) return;
 
     const asset = pickAsset(release.assets, !!portableFile);

@@ -32,7 +32,7 @@ const ENCODER_CANDIDATES = [
   { name: 'h264_qsv', args: ['-preset', 'veryfast', '-global_quality', '26'] },
   { name: 'h264_amf', args: ['-quality', 'balanced', '-qp_i', '26', '-qp_p', '26'] },
   { name: 'libx264', args: ['-preset', 'veryfast', '-crf', '23'] },        // GPL 构建才有，缺了就跳过
-  { name: 'libopenh264', args: ['-b:v', '4M'] }                            // LGPL 构建的软件兜底
+  { name: 'libopenh264' }                                                   // LGPL 构建的软件兜底（码率由 openh264Bitrate 动态给）
 ];
 
 // 判定档位失败/无法探测时用的兜底值：交给内核试播，再由渲染端的运行时兜底纠正
@@ -56,8 +56,6 @@ function configure(next) {
   }
   config = Object.assign({}, config, next);
 }
-
-function ffmpegPath() { return config.ffmpegPath; }
 
 // ============ 纯逻辑（可单测，无副作用） ============
 
@@ -114,7 +112,12 @@ function sanitize(name) {
 
 // 缓存名：同一文件必须稳定命中；文件变了（大小/时间）就换名
 function cacheFileName(inputPath, size, mtimeMs, tier) {
-  const base = sanitize(path.basename(inputPath, path.extname(inputPath))).slice(0, 60);
+  let base = sanitize(path.basename(inputPath, path.extname(inputPath))).slice(0, 60);
+  // Windows 保留设备名（CON/PRN/AUX/NUL/COM1~9/LPT1~9，带任意后缀如 con.backup 仍是设备）不能用作普通文件名
+  const checkName = base.trim().replace(/[. ]+$/, '');
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(checkName)) {
+    base = '_' + base;
+  }
   let h = 5381;
   const full = path.resolve(inputPath).toLowerCase();
   for (let i = 0; i < full.length; i++) h = ((h * 33) ^ full.charCodeAt(i)) >>> 0;
@@ -163,12 +166,14 @@ function progressPercent(outTimeSec, totalSec) {
 
 let versionOk = null;
 let availablePending = null;
+let shuttingDown = false; // killActive() 置位：退出途中不再拉起新的探测/转换进程
 // 异步探测（绝不用 spawnSync：那是同步阻塞，会把整个主进程的 IPC 与窗口按钮一起卡住最多 10 秒）
 async function isAvailable() {
   if (versionOk === true) return true;
   if (availablePending) return availablePending;
   availablePending = (async () => {
-    const exists = await fsp.access(config.ffmpegPath).then(() => true, () => false);
+    const targetPath = config.ffmpegPath;
+    const exists = await fsp.access(targetPath).then(() => true, () => false);
     if (!exists) return false;   // 文件不存在是稳定事实；其它失败不缓存，免得瞬时失败被永久钉成"不可用"
     const ok = await new Promise((resolve) => {
       let done = false;
@@ -182,7 +187,7 @@ async function isAvailable() {
         resolve(v);
       };
       try {
-        child = spawn(config.ffmpegPath, ['-hide_banner', '-version'], { windowsHide: true });
+        child = spawn(targetPath, ['-hide_banner', '-version'], { windowsHide: true });
       } catch (e) {
         return fin(false);
       }
@@ -193,7 +198,7 @@ async function isAvailable() {
       child.on('close', (code) => fin(code === 0 && /ffmpeg version/i.test(out)));
       timer = setTimeout(() => { try { child.kill(); } catch (e) {} fin(false); }, 10000);
     });
-    if (ok) versionOk = true;
+    if (ok && config.ffmpegPath === targetPath) versionOk = true; // 探测期间换了 ffmpegPath 则不污染新路径缓存
     return ok;
   })();
   try {
@@ -232,8 +237,9 @@ function releaseProbeSlot() {
 
 // 异步探测：`ffmpeg -i 文件` 无输出目标时必然以非零码退出，这是预期行为
 async function probeFile(file, key, expectedGen) {
+  if (shuttingDown) return null;
   await acquireProbeSlot();
-  if (key && expectedGen !== undefined && expectedGen !== generationOf(key)) {
+  if (shuttingDown || (key && expectedGen !== undefined && expectedGen !== generationOf(key))) {
     releaseProbeSlot();
     return null;
   }
@@ -297,6 +303,7 @@ function generationOf(key) {
 // 同一窗口发起新请求时调用：旧任务立刻杀掉、排队的旧任务醒来后自我作废
 function invalidate(key) {
   generations.set(key, generationOf(key) + 1);
+  pinnedProducts.delete(key);
   if (activeChild && activeKey === key) {
     try { activeChild.kill(); } catch (e) { /* 已退出 */ }
   }
@@ -353,6 +360,9 @@ function buildArgs(input, out, tier, probe, encoder) {
 // "Driver does not support the required nvenc API version. Required: 13.1 Found: 13.0"，
 // 早期版本漏了这条，导致本该退到软件编码的转码直接失败。
 function looksLikeEncoderFailure(text) {
+  // 解码器/滤镜缺失不是编码器问题（例如精简 ffmpeg 解不了 RealAudio 报 "Decoder (codec ra_144) not found"），
+  // 误判会白白换 5 个编码器重试一遍并掩盖真实原因
+  if (/Decoder \(codec|Unknown decoder|Unsupported codec/i.test(text || '')) return false;
   return /Error while opening encoder|Error initializing output stream|Cannot load|cannot load|No capable devices|No NVENC capable|Driver does not support|nvenc API version|OpenEncodeSession|InitializeEncoder failed|Unknown encoder|not found/i.test(text || '');
 }
 
@@ -369,7 +379,7 @@ function lowerPriority(child) {
   }
 }
 
-function runFfmpegOnce(args, key, durationSec, onProgress) {
+function runFfmpegOnce(args, key, durationSec, onProgress, tier) {
   return new Promise((resolve, reject) => {
     let stderrTail = '';
     let stdoutBuf = '';
@@ -418,11 +428,15 @@ function runFfmpegOnce(args, key, durationSec, onProgress) {
       if (progressLines.length === 0) return;
       const p = parseProgress(progressLines.join('\n'));
       progressLines = [];
-      if (p && Number.isFinite(p.totalSize) && p.totalSize > config.maxOutputBytes) {
+      // 体积上限只约束重编码：remux/audiofix 是复制流，产物约等于源文件大小，
+      // 源文件本身 >16GB 时不能把正常可转的复制档当"转出巨物"掐死（磁盘预检已按 1.05×输入拦截）
+      if (tier === 'transcode' && p && Number.isFinite(p.totalSize) && p.totalSize > config.maxOutputBytes) {
         tooLarge = true;
         try { child.kill(); } catch (e) { /* 已退出 */ }
       }
-      if (p && onProgress) onProgress({ percent: progressPercent(p.outTimeSec, durationSec), speed: p.speed });
+      if (p && onProgress) {
+        try { onProgress({ percent: progressPercent(p.outTimeSec, durationSec), speed: p.speed }); } catch (e) { /* 回调异常不影响转换 */ }
+      }
     };
     child.stdout.on('data', (d) => {
       lastActivity = Date.now();
@@ -472,20 +486,20 @@ function runFfmpegOnce(args, key, durationSec, onProgress) {
   });
 }
 
-// 输入文件本身有问题（损坏、半截下载、不存在、没权限）：换编码器重试没有意义，直接报错，
-// 否则一个坏文件会白跑 4 遍（每遍都起一个 ffmpeg）。
+// 输入/输出文件本身有问题（损坏、半截下载、不存在、没权限、磁盘满）：换编码器重试没有意义，
+// 直接报错，否则一个坏文件/满盘会白跑 4 遍（每遍都起一个 ffmpeg）。
 function looksLikeInputError(text) {
-  return /Invalid data found|Error opening input|No such file|moov atom not found|Permission denied|could not find codec parameters/i.test(text || '');
+  return /Invalid data found|Error opening input|No such file|moov atom not found|Permission denied|Read-only file system|No space left on device|Disk quota exceeded|Error opening output file|could not find codec parameters/i.test(text || '');
 }
 
 async function convertWithRetry(input, out, tier, probe, key, onProgress, encoders) {
-  if (tier !== 'transcode') return runFfmpegOnce(buildArgs(input, out, tier, probe, null), key, probe && probe.duration, onProgress);
+  if (tier !== 'transcode') return runFfmpegOnce(buildArgs(input, out, tier, probe, null), key, probe && probe.duration, onProgress, tier);
   let lastErr = null;
   for (const encoder of ENCODER_CANDIDATES) {
     if (encoders && encoders.size > 0 && !encoders.has(encoder.name)) continue;
     const startedAt = Date.now();
     try {
-      await runFfmpegOnce(buildArgs(input, out, tier, probe, encoder), key, probe && probe.duration, onProgress);
+      await runFfmpegOnce(buildArgs(input, out, tier, probe, encoder), key, probe && probe.duration, onProgress, tier);
       return;
     } catch (e) {
       if (e && e.name === 'CancelledError') throw e;
@@ -514,6 +528,7 @@ async function availableEncoders() {
   if (encoderCache && encoderCache.size > 0) return encoderCache;
   if (encodersPending) return encodersPending;
   encodersPending = (async () => {
+    const targetPath = config.ffmpegPath;
     const set = new Set();
     await new Promise((resolve) => {
       let done = false;
@@ -527,7 +542,7 @@ async function availableEncoders() {
         resolve();
       };
       try {
-        child = spawn(config.ffmpegPath, ['-hide_banner', '-encoders'], { windowsHide: true });
+        child = spawn(targetPath, ['-hide_banner', '-encoders'], { windowsHide: true });
       } catch (e) {
         return fin();
       }
@@ -544,7 +559,7 @@ async function availableEncoders() {
       });
       timer = setTimeout(() => { try { child.kill(); } catch (e) {} fin(); }, 15000);
     });
-    if (set.size > 0) encoderCache = set;   // 只在探测成功时缓存
+    if (set.size > 0 && config.ffmpegPath === targetPath) encoderCache = set;   // 只在探测成功且路径未变时缓存
     return set;
   })();
   try {
@@ -574,6 +589,9 @@ function estimateOutputBytes(tier, inputBytes, durationSec, height) {
 // 更糟的是可能把用户**正在看**的那个产物删掉（拖进度到未缓冲处就失败）。
 // 这里在每次 prepare 命中/产出产物时记一笔；进程重启后没有记录，退回用 mtime 兜底。
 const lastUsedAt = new Map();   // 产物绝对路径 → 最后使用时间戳
+// 正在播放的产物（key → 产物路径）：只在 prepare 成功返回产物时更新；cleanup 绝不淘汰它们。
+// 为什么需要：旧逻辑只靠 lastUsedAt 10 分钟新鲜期保护，长片播放超过 10 分钟后照样可能被淘汰删除。
+const pinnedProducts = new Map();
 
 function markUsed(productPath) {
   if (productPath) lastUsedAt.set(productPath, Date.now());
@@ -613,6 +631,7 @@ async function prepare(inputPath, opts = {}) {
   const myGen = generationOf(key);
   const stat = await fsp.stat(inputPath);
   if (!stat.isFile()) throw new Error('不是文件');
+  if (myGen !== generationOf(key)) throw makeCancelledError();
 
   const directUrl = pathToFileURL(inputPath).href;
   // 快速通道：原生可播的扩展名 + 没有指定强制档位 → 不做任何探测，直接播。
@@ -626,10 +645,14 @@ async function prepare(inputPath, opts = {}) {
     for (const t of ['transcode', 'audiofix']) {
       const cached = path.join(config.cacheDir, cacheFileName(inputPath, stat.size, stat.mtimeMs, t));
       if (await existsNonEmpty(cached)) {
+        if (myGen !== generationOf(key)) throw makeCancelledError();
         markUsed(cached);
+        pinnedProducts.set(key, cached);
         return { url: pathToFileURL(cached).href, tier: t, converted: true, cached: true };
       }
     }
+    if (myGen !== generationOf(key)) throw makeCancelledError();
+    pinnedProducts.delete(key);
     return { url: directUrl, tier: 'native', converted: false };
   }
 
@@ -638,7 +661,9 @@ async function prepare(inputPath, opts = {}) {
     for (const t of ['transcode', 'audiofix', 'remux']) {
       const cached = path.join(config.cacheDir, cacheFileName(inputPath, stat.size, stat.mtimeMs, t));
       if (await existsNonEmpty(cached)) {
+        if (myGen !== generationOf(key)) throw makeCancelledError();
         markUsed(cached);
+        pinnedProducts.set(key, cached);
         return { url: pathToFileURL(cached).href, tier: t, converted: true, cached: true };
       }
     }
@@ -663,15 +688,16 @@ async function prepare(inputPath, opts = {}) {
   if (myGen !== generationOf(key)) throw makeCancelledError();
   const tier = force || decideTier(probe);
   if (tier === 'native') {
+    pinnedProducts.delete(key);
     return { url: directUrl, tier, converted: false };
   }
 
   const outPath = path.join(config.cacheDir, cacheFileName(inputPath, stat.size, stat.mtimeMs, tier));
-  // 强制档位意味着"现有产物播不出来"：必须绕过缓存重转一次，否则命中同一个废产物，兜底等于空转
-  if (force) {
-    try { await fsp.unlink(outPath); } catch (e) { /* 还没有产物 */ }
-  } else if (await existsNonEmpty(outPath)) {
+  // 普通打开命中同一档产物直接复用；强制档位（运行时兜底）绝不能命中缓存，必须绕过去重转
+  if (!force && await existsNonEmpty(outPath)) {
+    if (myGen !== generationOf(key)) throw makeCancelledError();
     markUsed(outPath);
+    pinnedProducts.set(key, outPath);
     return { url: pathToFileURL(outPath).href, tier, converted: true, cached: true };
   }
 
@@ -682,9 +708,19 @@ async function prepare(inputPath, opts = {}) {
 
   return enqueue(async () => {
     if (myGen !== generationOf(key)) throw makeCancelledError();
-    // 排队期间可能有别的窗口把同一个文件转好了（多窗口同时打开同一部片的场景）→ 直接复用，别重复劳动
-    if (await existsNonEmpty(outPath)) {
+    if (force) {
+      // 强制档位必须删掉旧产物再转：unlink 若因文件被占用等非“不存在”原因失败，不能静默沿用旧废产物
+      try {
+        await fsp.unlink(outPath);
+      } catch (e) {
+        if (!e || e.code !== 'ENOENT') throw e;
+      }
+      if (myGen !== generationOf(key)) throw makeCancelledError();
+    } else if (await existsNonEmpty(outPath)) {
+      // 排队期间可能有别的窗口把同一个文件转好了（多窗口同时打开同一部片的场景）→ 直接复用，别重复劳动
+      if (myGen !== generationOf(key)) throw makeCancelledError();
       markUsed(outPath);
+      pinnedProducts.set(key, outPath);
       return { url: pathToFileURL(outPath).href, tier, converted: true, cached: true };
     }
     await fsp.mkdir(config.cacheDir, { recursive: true });
@@ -698,6 +734,7 @@ async function prepare(inputPath, opts = {}) {
     // 写成 "xxx.mp4.part" 会直接报 "Error opening output files: Invalid argument"（实测踩过）。
     const part = outPath.replace(/\.mp4$/, '.part.mp4');
     try { await fsp.unlink(part); } catch (e) { /* 不存在 */ }
+    if (myGen !== generationOf(key)) throw makeCancelledError();
     activeParts.add(part);   // 登记：cleanup 扫描时必须跳过，直至原子改名彻底落地或失败删除
     let renamed = false;
     try {
@@ -710,6 +747,7 @@ async function prepare(inputPath, opts = {}) {
       activeParts.delete(part);
     }
     markUsed(outPath);                  // 记录使用时间（缓存淘汰按它排，不用 Windows 上失效的 atime）
+    pinnedProducts.set(key, outPath);   // 正在播放的产物：cleanup 不得淘汰
     cleanup();                          // 顺手清一次缓存（内部节流到每分钟最多一次）
     return { url: pathToFileURL(outPath).href, tier, converted: true };
   });
@@ -750,13 +788,15 @@ async function cleanup(force) {
       }
     }
     if (total <= config.maxCacheBytes) return;
+    const pinned = new Set(pinnedProducts.values());
     files.sort((a, b) => a.used - b.used);
     for (const f of files) {
       if (total <= config.maxCacheBytes) break;
-      // 刚被使用过的产物（正在播的片）不许淘汰：删掉后拖进度条会直接失败。
+      if (pinned.has(f.p)) continue; // 本窗口正在播放的产物：绝对不许淘汰（长片播放超过 10 分钟也一样）
+      // 刚被使用过的产物不许淘汰：删掉后拖进度条会直接失败。
       // 已按使用时间升序排好，遇到第一个"还新鲜"的就可以整体停止（后面的只会更新）。
       if (now - f.used < 10 * 60 * 1000) break;
-      await fsp.unlink(f.p).catch(() => {});
+      try { await fsp.unlink(f.p); } catch (e) { continue; } // 删不掉（如被占用）不能记账减总量，否则会多删别的
       lastUsedAt.delete(f.p);
       total -= f.size;
     }
@@ -764,9 +804,10 @@ async function cleanup(force) {
 }
 
 // 关窗/退出时立刻杀掉所有在跑的 ffmpeg（含探测），避免留下一直吃 CPU 的孤儿进程。
-// 探测闸门的名额无需在此手动归还：被杀的探测进程仍会触发 'close'/'error'，
-// 由 probeFile 的 done() → releaseProbeSlot() 正常放行（同一条路径，不重复还）。
+// 同时作废所有窗口的代号：排队中的探测醒来后会因代号不匹配直接放弃，不会在退出途中再拉起新进程。
 function killActive() {
+  shuttingDown = true;
+  for (const k of generations.keys()) generations.set(k, generationOf(k) + 1);
   for (const child of children) {
     try { child.kill(); } catch (e) { /* 已退出 */ }
   }
@@ -777,7 +818,7 @@ function killActive() {
 
 // 自检用：把内部常量暴露出来（避免测试里再抄一份规则）
 module.exports = {
-  configure, ffmpegPath, isAvailable, probeFile, probeFileSync,
+  configure, probeFile, probeFileSync,
   parseProbe, decideTier, cacheFileName, parseProgress, progressPercent,
   prepare, invalidate, killActive, cleanup, looksLikeEncoderFailure, openh264Bitrate,
   looksLikeInputError, estimateOutputBytes,

@@ -11,13 +11,13 @@
 BBPlayer/
 ├── main.js                 # Electron 主进程：多窗口工厂/状态记忆、IPC 信任面、文件对话框、目录扫描、媒体兼容层接线
 ├── preload.js              # 预加载脚本：contextBridge 暴露 electronAPI（渲染进程唯一系统入口）
-├── renderer.js             # 渲染层全部业务逻辑（约 2800 行，单文件策略，每窗口一份独立实例）
+├── renderer.js             # 渲染层全部业务逻辑（约 2900 行，单文件策略，每窗口一份独立实例）
 ├── converter.js            # 媒体兼容层：探测 + 三档转换（换容器/换音频/重编码）+ 缓存 + 并发队列（v1.8.0 新增）
 ├── updater.js              # 启动时静默检查 GitHub Release，有新版本才弹窗并下载安装包（v1.10.0 新增）
 ├── index.html              # 界面结构 + 全部内联 CSS（"安静玻璃"低占用视觉 + 彩虹品牌体系 + 音乐播放效果层）
 ├── shared-video-exts.js    # 媒体扩展名单一事实来源：{ video, convertibleVideo, audio, all, nativeAll }
 ├── shared-subtitle-exts.js # 字幕扩展名单一事实来源：['srt','vtt','ass','ssa']（v1.6.1 新增）
-├── verify-exts.js          # 扩展名一致性对账脚本（shared-video-exts ↔ package.json fileAssociations）
+├── verify-exts.js          # 扩展名一致性对账脚本（shared-video-exts ↔ package.json fileAssociations + 字幕清单校验）
 ├── verify-converter.js     # 转换层自检：判定规则单测 + 真实样本对账 + 真实转换冒烟（v1.8.0 新增）
 ├── verify-renderer.js      # 渲染层无界面自检：DOM 桩真实执行 renderer.js 顶层脚本与事件回调（v1.8.0 新增）
 ├── verify-wiring.js        # 端到端接线对账：打包清单/preload API/IPC 通道/HTML 引用（v1.8.0 新增）
@@ -80,8 +80,9 @@ preload（沙箱无法 require 本地模块）与渲染进程经 IPC `app:getVid
   `.window-controls` 按键区）；`onDragStart()` 拖拽确认瞬间回调；`onPointerUp(dragged)`
   左键释放回调（dragged=是否发生了拖拽）；
 - **视频画面**：`onPointerDown` 清掉上一次单击挂起的 250ms 延时计时器；
-  `onPointerUp(false)`（纯单击）时延时 250ms 触发播放/暂停——延时用于给双击全屏让路
-  （双击会取消该计时器）；
+  `onPointerUp(false)`（纯单击）时延时 250ms 触发播放/暂停——延时用于给双击全屏让路；
+- **拖拽结束点击抑制（v1.10.2）**：`dragged=true` 释放后，在 window 捕获阶段临时吞掉随后补发的
+  `click`/`dblclick`（120ms），连续拖两次标题栏/画面不再误触最大化或全屏；
 - **标题栏**（v1.6.0 起 JS 拖拽，替代被移除的 `app-region: drag`）：纯拖拽无附加回调；
   双击标题栏空白区 = 最大化/还原（对齐原生标题栏习惯，双击处理已排除窗口按键区）。
 
@@ -123,7 +124,9 @@ UTF-8/UTF-16LE/UTF-16BE BOM 识别 → UTF-8 `fatal:true` 严格解码（非法�
   集合在 `createPlayerWindow()` 创建时加入、`closed` 时移除；发送窗口由 `windowOf(event)`
   （`BrowserWindow.fromWebContents(event.sender)`）定位。
 - 字幕读取有扩展名白名单 + 10MB 上限；`will-navigate` 与 `window-open` 已封死；
-- 新窗口播放入口 `window:openInNewWindow` 校验扩展名白名单 + `fs.existsSync`（运行中 `second-instance` 入口为异步 `fs.promises.access`）。
+- 新窗口播放入口 `window:openInNewWindow` 经扩展名白名单 + 异步 `resolveMediaPath` 校验；
+  运行中 `second-instance` 入口同样异步校验并按发起实例工作目录解析相对路径；
+  仅冷启动 argv 解析（`parseFilePathFromArgs`）在启动前做同步存在性检查。
 
 **v1.7.0 加固**：
 - `file:findCover` 补扩展名白名单（入参必须是受支持的媒体文件）——此前入参不校验时，
@@ -161,7 +164,7 @@ UTF-8/UTF-16LE/UTF-16BE BOM 识别 → UTF-8 `fatal:true` 严格解码（非法�
 - **字幕路径令牌**：同名字幕自动加载沿用 `currentFilePath === videoKey` 校验。
 
 **混拖字幕登记表**：视频 URL 转换与字幕文件解码完成顺序不定，
-拖入「视频 + 字幕」时把 `{ forVideo, text }` 登记到 `pendingDropSubtitle`，
+拖入「视频 + 字幕」时按视频 key 把字幕文本登记到 `pendingDropSubtitles`（Map，多条混拖互不覆盖），
 双方完成后各自调 `tryApplyPendingDropSubtitle()`——谁后到谁触发应用，
 事件驱动零轮询。附带效果：用户切走后再点回配套视频，字幕会自动补挂。
 
@@ -195,12 +198,13 @@ UTF-8/UTF-16LE/UTF-16BE BOM 识别 → UTF-8 `fatal:true` 严格解码（非法�
 - **自愈与降级**：每次应用音量时检测 `audioCtx.state === 'suspended'` 并自动 `resume()`；若环境不支持 Web Audio API 则无缝降级回原生 `0~100%` 控制；
 - **UI 增益警示**：音量超过 100%（进入超额放大区）时，滑块自动变为霓虹橙色（`#volume-range.boost`），提醒用户当前处于高增益状态。
 
-**v1.7.0 变更——管线改为首帧后惰性建立**：`initAudioPipeline()` 涉及 `new AudioContext()` 与
-`createMediaElementSource()`，需要初始化音频输出设备与音频线程，属于不可忽略的同步开销。
-它不再在 `restoreSettings` 中同步调用（那会把首帧、进而窗口内容一起往后推），改为首帧之后经
-`requestIdleCallback`（退回双 `requestAnimationFrame`）惰性建立；建成后立刻重跑
-`applyMasterVolume()`，让存档中 >100% 的增益档位立即生效。建管线之前音量只能走原生 0~100%，
-因此这段窗口期内会出现"UI 显示 150%、实际 100%"的短暂过渡。
+**启动期惰性建立（本次启动优化后）**：`initAudioPipeline()` 涉及 `new AudioContext()` 与
+`createMediaElementSource()`，需要初始化音频输出设备与音频线程，实测同步耗时 78~89ms。
+它不在 `restoreSettings` 中同步调用（会把首帧往后推），也不在首帧后经 `requestIdleCallback` 立刻建立
+（首帧刚出来时仍会卡一下）；改为通过 `ensureAudioPipeline()` 在**首次播放或首次调音量**时再建立，
+建好后立刻重跑 `applyMasterVolume()`，让存档中 >100% 的增益档位生效。
+建管线之前音量走原生 0~100%，播放开始时先建管线再 `play()`，避免开头几毫秒按原生音量出声
+（静音/低音量存档不会先响一下）。`gainNode` 初值直接对齐当前音量，不走从 1.0 滑到目标的过渡。
 `enterMusicMode()` 另有一次保底初始化，确保频谱所需的 `analyserNode` 必然存在。
 
 **v1.10.1 变更——闲置自动挂起**：新增 `audioCtxIdleTimer`，暂停 8 秒后若仍处于暂停状态则自动执行
@@ -230,7 +234,9 @@ UTF-8/UTF-16LE/UTF-16BE BOM 识别 → UTF-8 `fatal:true` 严格解码（非法�
    主窗口引用置空后，新弹窗级联退化为居中显示。
 6. **渲染进程独立性**：每个窗口各自加载一份 `index.html`/`renderer.js`，播放状态、
    字幕引擎、音量增益管线（各自独立 AudioContext）完全隔离；`localStorage` 因同源 file://
-   共享，历史与设置跨窗口一致。
+   共享，历史与设置跨窗口一致。**v1.10.2 跨窗口写入加固**：`persistSettings()` 只合并本窗口
+   相对启动基线真正改动过的字段；清空/删除历史时写入 `bb_player_history_tombstone` 回执，
+   各窗口在 5 秒打卡前同步回执并压制被删条目的写回（尚未改为主进程集中持久化）。
 7. **限制**：弹窗仅能打开**具备本地绝对路径**的视频（`canOpenInNewWindow` 判定盘符/UNC），
    拖拽且无物理路径的 blob 临时文件无法在另一窗口播放，UI 会给出明确 Toast。
 
@@ -446,14 +452,17 @@ JS 在三处写 `progressContainer.style.setProperty('--progress', …)`
    底色 `backgroundColor: '#08090C'` 与页面背景一致，所以不会闪白。
    旧版等 `ready-to-show`（首帧绘制完成）才 `show()`，用户在 Electron 整个启动期间看不到任何东西，
    体感就是"点了没反应、卡很久"。Electron 官方文档对复杂应用正是推荐"立即显示 + 设好 backgroundColor"。
-2. **音频管线移出关键路径**（`renderer.js`）：`initAudioPipeline()`（`new AudioContext()` +
-   `createMediaElementSource`）需要初始化音频输出设备与音频线程，不再于 `restoreSettings` 中同步调用；
-   改为首帧之后经 `requestIdleCallback`（退回双 `requestAnimationFrame`）惰性建立，
-   建成后立刻重跑 `applyMasterVolume()` 补齐存档中 >100% 的增益档位。
+2. **音频管线移出启动路径**（`renderer.js`）：`initAudioPipeline()`（`new AudioContext()` +
+   `createMediaElementSource`）需要初始化音频输出设备与音频线程，启动阶段（含首帧后 idle）完全不创建；
+   改为通过 `ensureAudioPipeline()` 在首次播放或首次调音量时惰性建立，
+   建成后立刻重跑 `applyMasterVolume()` 补齐存档中的增益档位。
    `enterMusicMode()` 另有一次保底初始化，确保频谱所需的 `analyserNode` 必然存在。
 3. **强制布局延后**：`applyAspectMode()` 会读 `videoContainer.clientWidth/clientHeight`（强制同步布局），
    同样延后到首帧后的 `requestAnimationFrame` 执行。`index.html` 中比例按钮文案与菜单选中态
    本来就是"自动"这一默认状态，因此延后看不出任何差别。
+4. **启动期后台杂务延后**（`main.js`）：转换缓存清理延后到启动后 5 秒、更新检查延后到 8 秒；
+   内置 ffmpeg 探测不再在启动时执行（`converter.prepare` 首次真正需要探测/转换时才惰性调用
+   `isAvailable()`，缺 ffmpeg 时仍会给出明确失败原因）。
 
 **由此引入的时序陷阱（维护必读）**：`restoreSettings` 在**脚本求值阶段**就同步执行。
 凡是被它（直接或间接）调用的函数所引用的顶层 `const`，**都必须声明在它之前**，
@@ -494,7 +503,8 @@ AC3 / EAC3 / DTS（高清片源"有画面没声音"的元凶）。
    转换产物只作为 `<video>` 的 src。否则标题会变成临时文件名、历史会记一堆临时路径、同名字幕会找不到。
 5. **产物与缓存**：`%TEMP%/BBPlayer-convert/<原名>.<路径哈希>.<大小>.<时间>.<档位>.<管线版本>.mp4`；
    先写 `.part.mp4` 再原子改名（**必须保留 .mp4 结尾**——ffmpeg 靠扩展名挑封装器，写成 `.mp4.part` 会直接失败）；
-   启动时清碎片、超 20GB 按最久未访问淘汰。
+   启动后延迟清理残留碎片、超 20GB 按最久未访问淘汰；正在播放窗口钉住的产物（`pinnedProducts`）
+   与 10 分钟内刚用过的产物不淘汰。
 6. **并发与取消**：全局队列并发 1；同一窗口换片时按"代号"作废旧任务并杀掉子进程；
    关窗/退出时 `killActive()`，不留孤儿 ffmpeg。进程优先级降到 below normal。
 7. **编码器选择**：`h264_nvenc → h264_qsv → h264_amf → libx264（GPL 构建才有）→ libopenh264`（LGPL 构建的软编码兜底）。
@@ -515,18 +525,19 @@ AC3 / EAC3 / DTS（高清片源"有画面没声音"的元凶）。
 11. **磁盘预检按产物估算**，不是按源文件体积：换容器/换音频 ≈ 源大小+300MB；重编码按 `目标码率×时长×1.5`。
     曾经用"源×1.5"估，结果 20GB 的 VOB 被要求 30GB 空间（实际产物 1~2GB），明明能转却被拒。
 12. **安全**：`spawn` 传参数组（不拼 shell 命令）、`windowsHide`、输入路径过扩展名白名单 + 存在性校验、
-    输出路径由主进程自己拼、磁盘空间预检、单文件产物体积有上限。
+    输出路径由主进程自己拼、磁盘空间预检、单文件产物体积上限（`maxOutputBytes` 只约束 `transcode` 重编码；
+    `remux`/`audiofix` 是复制档，产物约等于源文件大小，不受 16GB 上限拦截）。
 13. **v1.10.1 并发去重与全异步化**：`isAvailable()` / `availableEncoders()` 增加在途 Promise 去重与 stdout 上限截断；
     换片取消 `invalidate(key)` 可同步强杀 `activeProbes` 中的在途探测进程；`runFfmpegOnce()` 按 `/^progress=/i`
     帧边界累计块解析进度防止报文跨 chunk 截断；`activeParts.delete(part)` 移到 `rename` 外层 `finally`
     防止并发清理误删；`cleanup()` 改全异步 16 并发 `fsp.stat`；`configure()` 换 `ffmpegPath` 时清空探测缓存。
 
 **验证**：`npm run verify` 会跑 `verify-exts.js`（扩展名三层对账：原生 8 + 需转换 11 + 音频 6 = 25）
-与 `verify-converter.js`（判定规则单测 + 真实样本对账 + 真实转换冒烟 + 缓存命中共 36 项）。
-设 `BB_SAMPLES` 指向样本目录即可启用"真实样本"部分：
+与 `verify-converter.js`（判定规则单测 + 自带样本真实转换/体积闸门/进度上报 + 可选真实样本对账，
+当前共 39 项）。设 `BB_SAMPLES` 指向样本目录即可启用"真实样本"部分（未提供的样本自动跳过）：
 
 ```powershell
-$env:BB_SAMPLES = "D:\你的\样本目录"   # 至少包含 20_h264_aac.ts / 13_xvid_mp3.avi / 41_mkv_h264_ac3.mkv
+$env:BB_SAMPLES = "D:\你的\样本目录"   # 例如 20_h264_aac.ts / 13_xvid_mp3.avi 等样本
 npm run verify
 ```
 
@@ -574,7 +585,8 @@ npm run verify
 增加一批运行时依赖，与"运行时零依赖"纪律冲突。`updater.js` 只用 Electron 自带的 `net.fetch`
 完成"读 Release → 比版本 → 下载 → 启动安装器"。
 
-**流程**（`main.js` 在 `app.whenReady` 成功后 `setTimeout(..., 3000)` 调用一次，避免和启动期抢资源）：
+**流程**（`main.js` 在 `app.whenReady` 成功后 `setTimeout(..., 8000)` 调用一次，避免和启动期抢资源；
+启动时的缓存清理也同样延后 5 秒执行）：
 
 1. 拉最新 Release 取 `tag_name`，与 `app.getVersion()` 做**数字段比较**（`1.9.10 > 1.9.9`，忽略 `v` 前缀）；
 2. 不新于当前版本 → 直接返回，**不弹任何窗**；断网/限流/解析失败同样静默（只写 console）；
@@ -598,6 +610,85 @@ npm run verify
 ---
 
 ## 三、版本变更明细
+
+### v1.10.2——启动与流畅度优化 + 全量审查缺陷修复 + 多窗口/界面/测试文档加固
+
+> 本节记录 v1.10.2 相对 v1.10.1 的实际改动。**主设置结构不变**，新增一个跨窗口历史回执辅助键
+> `bb_player_history_tombstone`（旧版本可忽略）；覆盖安装即可，设置 / 播放列表 / 观看历史全部保留。
+
+#### A. 启动与运行流畅度
+- **移除启动期 FFmpeg 预探测**（`main.js`）：不再每次启动都 `spawn ffmpeg -version`；由
+  `converter.prepare()` 在首次真正需要探测/转换时才 `isAvailable()`，缺转换器仍报明确错误。
+- **启动杂务延后**（`main.js`）：转换缓存 `cleanup(true)` 延后 5 秒、更新检查延后 8 秒。
+- **音频管线首次播放/调音时才建立**（`renderer.js`）：启动与首帧后 idle 不再 `new AudioContext()`；
+  `ensureAudioPipeline()` 建管线时 `gainNode.gain.value` 直接对齐当前 `masterVolume`（避免静音/低音量
+  首播满音量爆音），并在 `loadAndPlayVideo`/`togglePlayPause` 的 `video.play()` 前先建管线。
+- **暂停休眠统一管理**：新增 `scheduleAudioSuspend()`，暂停 8 秒自动 `suspend()`；暂停态调音量只改
+  增益参数不唤醒已休眠上下文，暂停态首次建管线同样 8 秒后挂起；恢复播放/调音后正确唤醒。
+- **窗口状态落盘更稳**（`main.js`）：最大化/最小化都取 `getNormalBounds()`；异步写串行队列 + 版本号，
+  过期异步写不会覆盖关窗同步落盘。
+- **音乐封面残留清理**：`enterMusicMode()` 开始时先清行内 `background` 与 `--cover-glow`，新封面加载
+  成功后再写入。
+- **界面遮挡与可读性**（`index.html`）：字幕/续播提示 bottom 提到 118px；矮窗口（≤520px 高）压缩
+  并上移空状态；浅色主题空状态铺满并带主题底色；`prefers-reduced-motion` 下无限动画只播一次；
+  隐藏的标题栏/功能栏/抽屉加 `visibility: hidden`（保留过渡），不再能被 Tab 误聚焦；抽屉打开时
+  底部预留功能栏高度；标题栏 Logo 渐变坐标改百分比；补齐 `.ctrl-btn.small` 状态色与播放键 hover 底色。
+
+#### B. 主进程与转换层缺陷修复
+- **`media:prepare` 请求序号**（`main.js`）：非 force 请求在 await 前取 `prepareSeq`，stat 返回后若已有
+  更新选择则作废；`second-instance` 按 `workingDirectory` 解析相对路径；超过窗口上限时唤起主窗口；
+  `window-move` 同时拦截最大化窗口；`updater.showMessageBox` 无父窗口时走单参重载；最小窗口尺寸与
+  命令行参数候选过滤抽为共用常量/函数。
+- **转换层**（`converter.js`）：
+  - 强制档位删旧产物与缓存检查移入队列内，`force` 绝不再命中旧缓存；非 ENOENT 的删除失败如实抛出；
+  - 缓存快路径/原生快路径在每个 await 后补代号校验，过期请求不污染 `pinnedProducts`；
+  - `pinnedProducts` 钉住正在播放的产物，`cleanup()` 永不淘汰；删文件失败不再错减总量；
+  - `maxOutputBytes` 仅约束 `transcode`，不再误杀 >16GB 的复制档；
+  - Windows 保留设备名按首段匹配（`con.backup`/`com1.txt` 等带后缀也规避）；
+  - `Decoder (codec …) not found` 不再判成编码器故障；磁盘满/只读/权限/输出文件错误不重试；
+  - 进度回调异常兜底；`configure()` 改路径时在途探测结果不污染新路径缓存；`killActive()` 置
+    `shuttingDown` 并作废所有代号，排队探测醒来后不再启动；移除无用的 `ffmpegPath` 导出与
+    libopenh264 死 `args` 配置。
+
+#### C. 渲染层与页面缺陷修复
+- **加载失败回滚**：`loadAndPlayVideo` 用局部 `resolvedHasRealPath`，失败不冲掉旧片 `hasRealPath`；
+  新增 `lastLoadedPlaylistIndex` + `syncPlaylistActiveIndicator()`，快速连点/历史坏条目失败后
+  索引与高亮回到真正在播的条目，并重新排上旧片静音兜底检查；`prepareMedia` 调用加 try/catch。
+- **播放失败状态**：`error` 监听把 `isVideoLoaded` 复位，失败后拖入新文件可立即开播。
+- **历史/空列表**：`playPlaylistItem` 轻量高亮前校验首节点是真正列表项（带 `dataset.index`），
+  避免把空占位当条目；`resetPlayerToEmpty()` 补复位 `controlsIdleTimer`、控制栏/标题栏 `hide`、
+  全部菜单、`pendingDropSubtitles` Map 与 `manualSubtitleFor`。
+- **字幕**：空播放器拖入给出提示不渲染；字幕对话框打开前锁定 `targetVideo`；混拖字幕改
+  `pendingDropSubtitles` Map 互不覆盖；字幕解码失败给 Toast。
+- **多窗口存储**：`persistSettings()` 差量合并（快照基线）；历史清空/删除写回执键，其他窗口
+  打卡前 `syncHistoryTombstone()` 压制当前片写回。
+- **交互修复**：拖窗结束吞掉 click/dblclick（120ms）；点击控制栏/标题栏等交互区不再唤出标题栏；
+  错误自动跳集定时器补 `single-loop` 复查；无画面兜底在 `probeMedia` 失败（null）时不再盲目转码；
+  暂停态调音不唤醒 AudioContext。
+- **清理**：删除恒真条件（`video.src`、`prepareMedia` 函数存在判断）、无用的 `--spectrum-*` CSS 变量、
+  死测试桩；文件名/去扩展名统一 `baseNameOf()` / `stemOf()`；更新历史视图清空按钮 title。
+
+#### D. 测试、打包与文档
+- `verify-converter.js`（36 → **39 项**）：默认自带样本新增体积闸门与进度上报两项测试、每次运行清空
+  自带缓存；`MEASURED` 移除走快速通道的原生扩展名死条目，缺样本改为跳过并列出；`fileURLToPath`；
+  静态断言同步 `markUsed`/`pinnedProducts`。
+- `verify-renderer.js`（51 → **58 项**）：新增启动期不建 AudioContext、增益初值不爆音、暂停休眠调音不唤醒、
+  失败切换回滚、空列表历史点击、多窗口存储、空播放器拖字幕/对话框切片令牌、清空复位与失败复位等；
+  删除未使用测试桩，收紧弱断言，补顶层异常捕获。
+- `verify-wiring.js`：窗口上限计数先剥注释、移除重复尺寸断言；补充启动期约束、`prepareSeq`、
+  最小化 `getNormalBounds`、`workingDirectory`、`content-visibility`、AudioContext 休眠、历史事件委托、
+  同步写盘上限等静态契约。`verify-exts.js` 增加 `all` 严格拼接与字幕清单完整性校验。
+- `package.json` 打包清单排除仅构建期使用的 `build/icon.ico`；`tools/diag-cpu-gpu.js` 删除重复调用、
+  清理临时页、移除无用返回值并补 `--visible` 用法说明。
+- README / README_CN 更新版本徽标、自检项数与更新检查延迟（约 8 秒）；新增本文件中英文发布说明。
+
+#### E. 验证与遗留
+- 13 个 JS 文件逐个 `node --check` 通过；`npm run verify` 全绿：扩展名 25 项、转换层 39 项、
+  渲染层 58 项、接线与静态契约全部通过。
+- 按铁律未启动界面做人工视觉验收；布局相关改动按盒模型推算并通过静态契约锁定。
+- 仍未做：纯键盘操作自定义菜单/列表项、主进程集中持久化存储（多窗口已有差量合并与删除回执缓解）。
+
+---
 
 ### v1.10.1——全量性能与内存优化 + 异步 I/O 重构 + 安全边界与回归基建加固
 
@@ -654,8 +745,8 @@ npm run verify
 
 #### E. 测试与防退化基建增强
 
-- `verify-converter.js`（35 → **36 项**）：新增非原生文件二次打开直接命中磁盘缓存免探测直出断言；
-- `verify-renderer.js`（48 → **51 项**）：新增历史视图委托点击/就地删除、损坏存档 `Infinity` 拦截、并发同名字幕加载 3 大类回归锁；
+- `verify-converter.js`（35 → 36 项；后续审查扩充至当前 **39 项**）：新增非原生文件二次打开直接命中磁盘缓存免探测直出断言；
+- `verify-renderer.js`（48 → 51 项；后续审查扩充至当前 **58 项**）：新增历史视图委托点击/就地删除、损坏存档 `Infinity` 拦截、并发同名字幕加载 3 大类回归锁；
 - `verify-wiring.js`：新增**第 10 节架构与防退化契约**，静态与动态守护 HTTPS 校验、`.part` 异步清理、零回流 CSS、`content-visibility`、`AudioContext` 休眠、历史事件委托与非必要同步 `writeFileSync` 防护；
 - `npm run verify` 全部通过，全仓 JS 语法检查无误。
 
@@ -1631,8 +1722,8 @@ Electron 真实启动冒烟测试零报错。
 - 语法门禁必须**逐个文件**跑：`node --check` 只会检查第一个文件参数，写成
   `node --check main.js preload.js …` 时后面几个文件其实是被忽略的"假通过"。
   Windows PowerShell 写法（新增 JS 文件时**必须同步加进这个清单**）：
-  `Get-ChildItem main.js,preload.js,renderer.js,converter.js,updater.js,shared-video-exts.js,shared-subtitle-exts.js,verify-exts.js,verify-converter.js,verify-renderer.js,verify-wiring.js | ForEach-Object { node --check $_.FullName }`；
-- `node verify-exts.js`：扩展名一致性对账（`shared-video-exts.js` ↔ `package.json` 的 `build.fileAssociations`）；
+  `Get-ChildItem main.js,preload.js,renderer.js,converter.js,updater.js,shared-video-exts.js,shared-subtitle-exts.js,verify-exts.js,verify-converter.js,verify-renderer.js,verify-wiring.js,build/afterPack.js,tools/diag-cpu-gpu.js | ForEach-Object { node --check $_.FullName }`；
+- `node verify-exts.js`：扩展名一致性对账（`shared-video-exts.js` ↔ `package.json` 的 `build.fileAssociations`，并校验字幕扩展名清单完整性）；
 - `node verify-converter.js`：转换层自检（判定规则单测 + 可选真实样本对账与转换冒烟，见第 20 节）；
 - `node verify-renderer.js`：渲染层无界面自检。用 Node `vm` + 一套 DOM/Electron 桩**真实执行
   `renderer.js` 顶层脚本**并驱动其事件回调，覆盖：顶层求值无异常（专盯暂时性死区 TDZ 这类
@@ -1643,8 +1734,9 @@ Electron 真实启动冒烟测试零报错。
 - `node verify-wiring.js`：端到端接线对账。本项目是"零构建" Electron 应用，主进程 / preload /
   渲染进程 / 打包清单 / HTML 之间的契约全靠手写字符串对齐，没有类型系统或打包器帮忙检查，
   对不上的症状往往是运行时静默失效（调不存在的 API、监听永不发送的通道、打包漏文件）。
-  这一条把五组契约机器化：打包必需文件齐全、主进程本地依赖可解析、renderer 调用的 API 全部
-  已在 preload 暴露、IPC 通道发/收双向对账、HTML 引用的本地资源存在；
+  这一条把多组契约机器化：打包必需文件齐全、主进程本地依赖可解析、renderer 调用的 API 全部
+  已在 preload 暴露、IPC 通道发/收双向对账、HTML 引用的本地资源存在，以及窗口钳制/目录截断/
+  控制栏毛玻璃/启动期不预探测 ffmpeg/空状态底色/减少动效等静态防退化断言；
 - `npm run verify` 串起上面四个脚本（顺序执行，任一失败即非零退出）。
 - 曾用 `puppeteer-core` + 注入 stub `electronAPI` 的临时 HTML 页面做无头浏览器回归
   （真实鼠标/拖拽事件），临时页测后即删，**未保留入库**（历史尝试，勿当作现存能力）。
@@ -1659,7 +1751,7 @@ Electron 真实启动冒烟测试零报错。
 :: 源码方式运行测试（自动装环境，支持把视频文件拖到 bat 图标上直接播）
 run-test.bat
 
-:: 扩展名一致性对账（shared-video-exts / shared-subtitle-exts ↔ package.json）
+:: 扩展名一致性对账（媒体扩展名 ↔ package.json fileAssociations + 字幕清单完整性）
 npm run verify
 
 :: 打包 Windows 安装版 + 便携版（输出到 release-dist/）
