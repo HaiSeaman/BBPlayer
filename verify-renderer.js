@@ -896,6 +896,19 @@ async function openFileSingleLoadTest() {
   assert.strictEqual(readVar(env2, 'currentPlaylistIndex'), 0, '双击新文件后应切到该文件播放');
 }
 
+// 切播时旧画面挂起的 250ms 单击回调必须作废：否则会在新片自动播放后 250ms 把它误暂停/误播放
+async function pendingClickCancelOnLoadTest() {
+  const env = loadRenderer();
+  await new Promise(r => setTimeout(r, 10));
+  let fired = 0;
+  env.sandbox.__markClick = () => { fired++; };
+  callFn(env, `clickTimer = setTimeout(() => { __markClick(); }, 250);`);
+  await callFn(env, "loadAndPlayVideo('D:/v/next.mp4')");
+  assert.strictEqual(readVar(env, 'clickTimer'), null, '切播后必须清掉挂起的画面单击计时器');
+  runTimers(env, 250);
+  assert.strictEqual(fired, 0, '旧画面单击的延时回调不得在新片加载后执行');
+}
+
 // 清空播放器后必须判定为"无媒体"：Chromium 会把空 src 解析成文档地址（实测拿回 index.html），
 // 旧实现用 !!video.src 判断，导致空窗口里标题栏也会自动隐藏。
 function emptyStateHasNoMediaTest() {
@@ -1070,6 +1083,22 @@ async function musicAndDurationTest() {
     }
     env.videoEl._state.duration = 100;
     assert.strictEqual(hasSeekable(), true, '正常时长必须可 seek');
+  });
+
+  ok('音乐模式不显示外挂字幕（无画面音轨的 mp4 不把字幕叠在封面层上）', () => {
+    const env = loadRenderer();
+    callFn(env, `
+      isMusicMode = true;
+      currentSubtitleData = [{ start: 0, end: 10, text: '不该出现' }];
+      isSubtitleVisible = true;
+      customSubtitle.classList.remove('hidden');
+      lastRenderedSubText = '不该出现';
+      renderSubtitlesAt(1);
+    `);
+    assert.strictEqual(callFn(env, "customSubtitle.classList.contains('hidden')"), true,
+      '音乐模式下字幕必须保持隐藏');
+    assert.strictEqual(readVar(env, 'lastRenderedSubText'), null,
+      '音乐模式收起字幕后必须清空文字缓存，退出音乐模式时才能重新显示');
   });
 }
 
@@ -1288,6 +1317,15 @@ async function failedSwitchKeepsStateTest() {
   assert.strictEqual(callFn(env, "playlistItemsContainer.children[0].classList.contains('active')"), true,
     '回滚后高亮必须回到正在播放的条目 A（不能停在失败的 B）');
   assert.strictEqual(callFn(env, "playlistItemsContainer.children[1].classList.contains('active')"), false);
+}
+
+// 混拖（视频+字幕）时字幕读取/解码失败也必须有 Toast 反馈（不能只对纯拖字幕提示）
+async function mixedDragSubtitleFailureToastTest() {
+  const env = loadRenderer();
+  callFn(env, `loadDraggedSubtitle({ arrayBuffer: () => Promise.reject(new Error('decode failed')) }, 'D:/v/a.mp4');`);
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+  assert.ok(env.byId('global-toast').textContent.includes('读取字幕文件失败'),
+    '混拖字幕解码失败必须弹出失败提示（实际提示：' + env.byId('global-toast').textContent + '）');
 }
 
 // 空播放器拖入字幕：没有视频可挂，不得把字幕渲染到空状态上
@@ -1549,6 +1587,11 @@ function historyDelegationAndDeleteTest() {
   }`);
   assert.strictEqual(callFn(env, 'playlistCountEl.textContent'), '0 条历史');
   assert.ok(callFn(env, 'playlistItemsContainer.innerHTML').includes('暂无观看历史'), '删空后应展示空占位');
+
+  // 损坏存档：JSON 里的 1e309 会解析成 Infinity，不能污染续播/历史列表
+  callFn(env, `localStorage.setItem('bb_player_history', '{"D:/v/inf.mp4":{"t":1e309,"ts":1}}');`);
+  const h = callFn(env, 'loadHistory')();
+  assert.strictEqual(h['D:/v/inf.mp4'], undefined, '非有限的播放进度必须被 loadHistory 过滤');
 }
 
 // 23) restoreSettings 非法数值校验 + resetPlayerToEmpty 完整复位
@@ -1560,13 +1603,14 @@ function settingsAndResetSanityTest() {
   assert.strictEqual(readVar(env, 'subtitleOffset'), 0, '非有限字幕偏移必须被丢弃');
   assert.strictEqual(readVar(env, 'currentSubtitleFontSize'), 22, '非有限字幕字号必须被丢弃');
 
-  callFn(env, `
+    callFn(env, `
     videoTitleEl.textContent = '旧视频.mp4';
     currentTimeEl.textContent = '01:23';
     durationEl.textContent = '04:56';
     if (titleBar) titleBar.classList.add('hide');
     if (controlBar) controlBar.classList.add('hide');
     controlsIdleTimer = setTimeout(() => {}, 3000);
+    clickTimer = setTimeout(() => {}, 250);
     pendingDropSubtitles.set('D:/v/x.mp4', '旧字幕');
     manualSubtitleFor = 'D:/v/x.mp4';
     resetPlayerToEmpty();
@@ -1577,6 +1621,7 @@ function settingsAndResetSanityTest() {
   assert.strictEqual(callFn(env, "titleBar.classList.contains('hide')"), false, '清空播放器后标题栏不得保持隐藏');
   assert.strictEqual(callFn(env, "controlBar.classList.contains('hide')"), false, '清空播放器后底部功能栏不得保持隐藏');
   assert.strictEqual(callFn(env, 'controlsIdleTimer'), null, '清空播放器后控制栏闲置计时器必须清掉');
+  assert.strictEqual(callFn(env, 'clickTimer'), null, '清空播放器后画面单击延时计时器必须清掉（否则 250ms 后会误触发播放切换）');
   assert.strictEqual(callFn(env, 'pendingDropSubtitles.size'), 0, '清空播放器后旧的混拖字幕登记必须清空');
   assert.strictEqual(callFn(env, 'manualSubtitleFor'), null, '清空播放器后手动字幕优先标记必须清空');
   assert.strictEqual(callFn(env, "customSubtitle.classList.contains('hidden')"), true, '清空播放器后字幕必须带 .hidden');
@@ -1610,11 +1655,13 @@ function settingsAndResetSanityTest() {
   await okAsync('空列表从历史视图点条目：必须渲染真实列表项而不是高亮空占位', historyClickEmptyPlaylistTest);
   await okAsync('切换失败时旧片的 currentFilePath / hasRealPath 不得被半截清掉', failedSwitchKeepsStateTest);
   ok('空播放器拖入字幕给出明确提示，不渲染到空状态', dragSubtitleNoVideoTest);
+  await okAsync('混拖字幕解码失败也给出 Toast 反馈', mixedDragSubtitleFailureToastTest);
   await okAsync('字幕对话框期间切片：旧字幕不得挂到新片上', subtitleDialogTokenTest);
   await fallbackTest();
   await okAsync('兜底换源后保持原来的播放/暂停状态（播放中换源不得停住）', fallbackResumePlaybackTest);
   ok('清空播放器后不视为已加载媒体（空状态标题栏常驻）', emptyStateHasNoMediaTest);
   await okAsync('双击打开文件：立即切播且只加载一次（不重复转码）', openFileSingleLoadTest);
+  await okAsync('切播时旧画面挂起的单击延时必须作废（不会 250ms 后误暂停新片）', pendingClickCancelOnLoadTest);
   await okAsync('拖入字幕解码期间换片：旧字幕不得挂上新视频、不得污染手动优先标记', dragSubtitleRaceTest);
   await okAsync('scheduleAudioCheck：同路径重新加载（loadSequence 已变）后不得再触发探测', audioCheckSequenceTest);
   await okAsync('快速连切视频：被打断的加载不得残留 loadedmetadata/error 监听器', loadListenerLeakTest);

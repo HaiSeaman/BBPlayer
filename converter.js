@@ -435,7 +435,7 @@ function runFfmpegOnce(args, key, durationSec, onProgress, tier) {
         try { child.kill(); } catch (e) { /* 已退出 */ }
       }
       if (p && onProgress) {
-        try { onProgress({ percent: progressPercent(p.outTimeSec, durationSec), speed: p.speed }); } catch (e) { /* 回调异常不影响转换 */ }
+        try { onProgress({ percent: progressPercent(p.outTimeSec, durationSec), speed: p.speed, tier }); } catch (e) { /* 回调异常不影响转换 */ }
       }
     };
     child.stdout.on('data', (d) => {
@@ -486,10 +486,12 @@ function runFfmpegOnce(args, key, durationSec, onProgress, tier) {
   });
 }
 
-// 输入/输出文件本身有问题（损坏、半截下载、不存在、没权限、磁盘满）：换编码器重试没有意义，
-// 直接报错，否则一个坏文件/满盘会白跑 4 遍（每遍都起一个 ffmpeg）。
+// 输入/输出文件本身有问题（损坏、半截下载、不存在、没权限、磁盘满、缺解码器）：换编码器重试没有意义，
+// 直接报错，否则一个坏文件/满盘/缺解码器会白跑 4 遍（每遍都起一个 ffmpeg）。
+// 缺解码器（如精简 ffmpeg 解不了 RealAudio 报 "Decoder (codec ra_144) not found"）也必须归到这里：
+// 否则它会在 3 秒内快速失败，被 convertWithRetry 的"失败太快就换编码器"分支当成编码器故障重试 5 遍。
 function looksLikeInputError(text) {
-  return /Invalid data found|Error opening input|No such file|moov atom not found|Permission denied|Read-only file system|No space left on device|Disk quota exceeded|Error opening output file|could not find codec parameters/i.test(text || '');
+  return /Invalid data found|Error opening input|No such file|moov atom not found|Permission denied|Read-only file system|No space left on device|Disk quota exceeded|Error opening output file|could not find codec parameters|Decoder \(codec[^)]*\) not found|Unknown decoder|Unsupported codec/i.test(text || '');
 }
 
 async function convertWithRetry(input, out, tier, probe, key, onProgress, encoders) {

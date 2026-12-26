@@ -67,17 +67,22 @@ preload（沙箱无法 require 本地模块）与渲染进程经 IPC `app:getVid
 > 视为 HTCAPTION，会**吞掉该区域全部鼠标事件**——隐藏后鼠标移进顶部热区收不到 mousemove
 > （唤不出），停放标题栏上 3 秒兜底计时无人清零（当面收起）。改为 JS pointer 拖拽（见下节）
 > 后事件全程可达，显隐契约行为确定化。
+>
+> **v1.10.3 严重修复**：空状态 `#empty-state` 同样严禁使用 `-webkit-app-region: drag`。它铺满整窗
+> （`inset:0`），整窗 OS 级拖拽区会盖过标题栏的 `no-drag`，Windows 命中测试（`WM_NCHITTEST`）对
+> 右上角最小化/最大化/关闭返回 `HTCAPTION`，点击被当成拖窗口吞掉、按钮全部失效；现改为 `no-drag`
+> + JS 拖拽（见第 2 节），并加入静态防退化契约。
 
-### 2. 窗口拖拽（视频画面 + 标题栏）与单击播放手势
+### 2. 窗口拖拽（视频画面 + 标题栏 + 空状态背景）与单击播放手势
 
-视频画面与标题栏共用同一套拖拽实现 `bindWindowDrag(el, callbacks)`（v1.6.1 起为单一函数，
+视频画面、标题栏与空状态背景共用同一套拖拽实现 `bindWindowDrag(el, callbacks)`（v1.6.1 起为单一函数，
 此前两处约 45 行近重复实现已合并）：
 
 - **统一契约**：左键 `pointerdown` 起手记录屏幕坐标，位移 >4px 确认为拖拽
   （经 IPC `window-move` 让主进程移动，rAF 合帧每帧至多同步一次）；
   `pointerup`/`pointercancel`/窗口 `blur`（Alt-Tab）均兜底清理监听器，防累积；
 - **回调注入差异**：`onPointerDown(e)` 返回 false 可否决本次按下（标题栏用它排除
-  `.window-controls` 按键区）；`onDragStart()` 拖拽确认瞬间回调；`onPointerUp(dragged)`
+  `.window-controls` 按键区，空状态背景排除 `.empty-actions` 按钮区）；`onPointerUp(dragged)`
   左键释放回调（dragged=是否发生了拖拽）；
 - **视频画面**：`onPointerDown` 清掉上一次单击挂起的 250ms 延时计时器；
   `onPointerUp(false)`（纯单击）时延时 250ms 触发播放/暂停——延时用于给双击全屏让路；
@@ -85,6 +90,12 @@ preload（沙箱无法 require 本地模块）与渲染进程经 IPC `app:getVid
   `click`/`dblclick`（120ms），连续拖两次标题栏/画面不再误触最大化或全屏；
 - **标题栏**（v1.6.0 起 JS 拖拽，替代被移除的 `app-region: drag`）：纯拖拽无附加回调；
   双击标题栏空白区 = 最大化/还原（对齐原生标题栏习惯，双击处理已排除窗口按键区）。
+- **空状态背景（v1.10.3）**：`#empty-state` 改为 `no-drag`（严禁整窗 `app-region: drag`，原因见第 1 节），
+  由 `bindWindowDrag(emptyState, { onPointerDown: e => !e.target.closest('.empty-actions') })`
+  保留背景拖窗能力；`verify-wiring.js` 静态锁住「禁止整窗 drag + 排除 `.empty-actions`」。
+- **画面单击计时清理（v1.10.3）**：单击画面延迟 250ms 的 `clickTimer` 由 `clearPendingVideoClick()` 统一清理——
+  画面再次 pointerdown、切播 `loadAndPlayVideo()` 入口、`resetPlayerToEmpty()`、双击全屏，以及 window 捕获阶段
+  pointerdown 目标不是 `<video>` 时都会作废，避免旧单击在新片或新操作之后翻转播放状态。
 
 ### 3. 拖放文件
 
@@ -116,6 +127,11 @@ UTF-8/UTF-16LE/UTF-16BE BOM 识别 → UTF-8 `fatal:true` 严格解码（非法�
 4 种扩展名后再按既定顺序取首个命中，缩短带外挂字幕视频的加载延迟；`#custom-subtitle-text` 显隐
 统一改用 `.hidden` CSS 类（移除内联 `style="display: none;"`）。
 
+**v1.10.3 修复**：音乐模式（`isMusicMode`）不显示外挂字幕——`renderSubtitlesAt()` 增加 `isMusicMode`
+隐藏分支，`enterMusicMode()` 进入时立即收起已渲染字幕，`checkAndAutoLoadSubtitles()` 在音乐模式跳过
+加载与「已自动载入」提示，避免无画面音轨的 mp4/mkv 把同名字幕叠在封面层上；视频+字幕混拖时字幕解码
+失败也弹 Toast，纯拖字幕文件为空/解码不出文字同样明确提示「读取字幕文件失败」。
+
 ### 5. IPC 安全面（v1.4.4 起为多窗口信任面）
 
 所有主进程 IPC 处理器经 `isTrustedSender()` 校验发送方：
@@ -146,6 +162,8 @@ UTF-8/UTF-16LE/UTF-16BE BOM 识别 → UTF-8 `fatal:true` 严格解码（非法�
 - `bb_player_settings`：音量/倍速/字幕样式偏移/播放模式（滑块拖动 `input` 与滚轮调音走
   `schedulePersistSettings()` 250ms 防抖写盘并在 `beforeunload` 兜底刷盘；`restoreSettings()` 对字幕偏移
   与字号校验 `Number.isFinite`，拦截 `Infinity` / `NaN` 损坏存档）。
+- **损坏历史防护（v1.10.3）**：`loadHistory()` 过滤 `t` 非有限或负数的条目，`checkHistoryResume()` 追加
+  `Number.isFinite(saved.t)` 校验，避免 `1e309 → Infinity` 之类坏存档污染续播时间。
 
 ### 7. 内存管理要点
 
@@ -268,6 +286,8 @@ UTF-8/UTF-16LE/UTF-16BE BOM 识别 → UTF-8 `fatal:true` 严格解码（非法�
   改为复用 `spectrumBins`（仅在桶数变化时重建），消除音乐播放期间每秒约 60 次的短命分配；
 - **v1.10.1 进一步降负**：`applyCoverGlow()` 复用模块级 24×24 `coverGlowCanvas` 离屏画布，
   切歌不再重复创建 canvas；`setupSpectrumCanvas()` 在缓冲物理尺寸未变化时跳过重置。
+- **v1.10.3 字幕隔离**：音乐模式隐藏外挂字幕（`renderSubtitlesAt()` 守 `isMusicMode`、`enterMusicMode()`
+  立即收起已渲染字幕、同名自动探测跳过），无画面音轨的 mp4/mkv 不会把 srt 叠在封面层上。
 
 ### 13. 窗口关闭与退出策略（v1.5.0 曾为托盘常驻，现已改为关闭即退出）
 
@@ -531,6 +551,10 @@ AC3 / EAC3 / DTS（高清片源"有画面没声音"的元凶）。
     换片取消 `invalidate(key)` 可同步强杀 `activeProbes` 中的在途探测进程；`runFfmpegOnce()` 按 `/^progress=/i`
     帧边界累计块解析进度防止报文跨 chunk 截断；`activeParts.delete(part)` 移到 `rename` 外层 `finally`
     防止并发清理误删；`cleanup()` 改全异步 16 并发 `fsp.stat`；`configure()` 换 `ffmpegPath` 时清空探测缓存。
+14. **v1.10.3 进度档位与缺解码器不重试**：`runFfmpegOnce()` 的进度回调携带 `tier`（主进程原样下发），
+    界面长转码期间保持「换容器 / 换音频 / 重新编码」档位文案；`looksLikeInputError()` 补入
+    `Decoder (codec …) not found` / `Unknown decoder` / `Unsupported codec`，避免缺解码器快速失败时被
+    `<3s` 分支误判成编码器故障白换 5 个编码器；`verify-converter.js` 已补对应断言。
 
 **验证**：`npm run verify` 会跑 `verify-exts.js`（扩展名三层对账：原生 8 + 需转换 11 + 音频 6 = 25）
 与 `verify-converter.js`（判定规则单测 + 自带样本真实转换/体积闸门/进度上报 + 可选真实样本对账，
@@ -610,6 +634,51 @@ npm run verify
 ---
 
 ## 三、版本变更明细
+
+### v1.10.3——空状态窗口控制按钮修复 + 全模块审查缺陷修复
+
+> 本节记录 v1.10.3 相对 v1.10.2 的实际改动。**无存储格式变化**，覆盖安装即可，设置 / 播放列表 / 观看历史全部保留。
+
+#### A. 严重 BUG 修复：空界面右上角窗口按钮无法点击
+- **现象**：打开软件、未加载任何视频时，右上角最小化 / 最大化 / 关闭按键可见却无法点击；中间「选择文件 / 打开文件夹」正常。
+- **根因**：`index.html` 的 `#empty-state` 铺满整窗（`inset:0`）却带 `-webkit-app-region: drag`。Windows 命中测试
+  （`WM_NCHITTEST`）对整窗返回 `HTCAPTION`，点击被系统当成拖动标题栏吞掉，根本到不了按钮 click；
+  `.empty-actions` 因另有 `no-drag` 留洞才可点击。
+- **修复**：`#empty-state` 改为 `no-drag`（并移除不再需要的 `.empty-actions` 单独 `no-drag` 规则）；
+  `renderer.js` 改用 `bindWindowDrag(emptyState, { onPointerDown: e => !e.target.closest('.empty-actions') })`
+  保留空状态背景拖窗，按钮区不参与拖拽；`verify-wiring.js` 新增静态防退化契约（禁止整窗 drag + 锁定空状态 JS 拖拽）。
+- **验证**：隐藏窗口无界面诊断（`show:false`）发送系统 `WM_NCHITTEST`：修复前三个按钮坐标均为 `HTCAPTION(2)`，
+  修复后全部为 `HTCLIENT(1)`；隐藏窗口注入点击三个按钮均能进入主进程 IPC，选择文件按钮仍正常，控制台无报错。
+
+#### B. 全模块审查修复
+- **画面单击延迟**（`renderer.js`）：新增 `clearPendingVideoClick()`；在 `loadAndPlayVideo()` 入口、`resetPlayerToEmpty()`、
+  画面 pointerdown / 双击全屏，以及 window 捕获阶段 pointerdown 目标不是 `<video>` 时统一作废挂起的 250ms 单击计时器，
+  避免旧画面单击在新片加载后或点击其他控件后额外翻转播放状态。
+- **音乐模式字幕**（`renderer.js`）：`renderSubtitlesAt()` 增加 `isMusicMode` 隐藏分支；`enterMusicMode()` 进入时立即
+  收起已渲染字幕；`checkAndAutoLoadSubtitles()` 在音乐模式跳过加载与 Toast，无画面音轨的 mp4/mkv 不再把字幕叠在封面层上。
+- **字幕拖入反馈**（`renderer.js`）：`loadDraggedSubtitle()` 混拖字幕解码失败也弹 Toast；纯拖字幕文件为空 / 解码不出文字
+  同样提示「读取字幕文件失败」，不再静默无反应。
+- **损坏历史存档**（`renderer.js`）：`loadHistory()` 过滤 `t` 非有限 / 负数条目，`checkHistoryResume()` 追加
+  `Number.isFinite(saved.t)` 校验，防止 `1e309 → Infinity` 之类坏数据污染续播。
+- **转换器**（`converter.js`）：`looksLikeInputError()` 补入 `Decoder (codec …) not found` / `Unknown decoder` /
+  `Unsupported codec`，缺解码器快速失败不再被 `<3s` 分支当编码器故障重试 5 遍；`runFfmpegOnce()` 进度回调携带
+  `tier`，长转码期间档位文案不丢失。
+
+#### C. 测试与验证
+- `verify-converter.js`：补充「缺解码器归入不可重试错误」「进度事件携带档位」两项断言（仍 39 项）。
+- `verify-renderer.js`（58 → **61 项**）：新增混拖字幕解码失败 Toast、音乐模式隐藏字幕、切播作废挂起画面单击 3 项；
+  原有历史 / 清空复位用例补充非有限进度过滤与 `clickTimer` 清理断言。
+- `verify-wiring.js`：新增空状态 `no-drag` + JS 拖拽静态契约。
+- `npm run verify` 全绿：扩展名 25 项、转换层 39 项、渲染层 61 项、接线与静态契约全部通过；改动 JS 文件
+  `node --check` 通过，编辑器诊断无错误。
+- 按铁律未启动可见界面做人工视觉验收；无界面诊断脚本为临时文件，验证后已清理。
+
+#### D. 发布物
+- 版本号同步为 `1.10.3`（`package.json` / `package-lock.json` / README 徽标）；
+- `docs/RELEASE-NOTES-1.10.3.md` 与 `docs/RELEASE-NOTES-1.10.3-EN.md` 中英文版发布说明；
+- `BBPlayer Setup 1.10.3.exe`（NSIS 安装版）与 `BBPlayer 1.10.3.exe`（便携版），由 `npm run build` 产出。
+
+---
 
 ### v1.10.2——启动与流畅度优化 + 全量审查缺陷修复 + 多窗口/界面/测试文档加固
 

@@ -6,7 +6,7 @@
 ![JavaScript](https://img.shields.io/badge/JavaScript-ES6+-F7DF1E?style=for-the-badge&logo=javascript&logoColor=black)
 ![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?style=for-the-badge&logo=windows&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)
-![Version](https://img.shields.io/badge/Version-1.10.2-ff3b4e?style=for-the-badge)
+![Version](https://img.shields.io/badge/Version-1.10.3-ff3b4e?style=for-the-badge)
 
 **纯粹、轻量、高颜值的 Windows 无边框本地多媒体播放器**
 
@@ -33,7 +33,7 @@
 ### 🖥️ 播放体验
 - **无边框窗口 + 全透明标题栏**：文字与按键叠加自适应字影，在任意视频画面上清晰可读。
 - **智能隐藏式 UI**：标题栏与功能栏从感应区滑入、鼠标移开立即收起；播放中 3 秒无操作自动隐藏兜底；空状态下窗口按键常驻可用。
-- **按住拖动窗口**：视频画面与标题栏均可拖拽（单击 = 播放/暂停，双击画面 = 全屏；双击标题栏 = 最大化/还原）。
+- **按住拖动窗口**：视频画面、标题栏与空状态背景均可拖拽（单击 = 播放/暂停，双击画面 = 全屏；双击标题栏 = 最大化/还原）。
 - **比例自动贴合**：窗口按视频分辨率锁定，消除黑边；手动拉伸即解除锁定。
 - **彩虹品牌视觉**：渐变播放三角应用图标（任务栏 / EXE / 全部文件关联）、恒定色带彩虹进度条、透明底彩虹渐变播放键。
 - **启动更轻**：启动期不预探测内置转换器、不提前初始化音频引擎，缓存清理与更新检查延后执行；首次播放/调音量时才建立音频管线并直接对齐存档音量。
@@ -137,7 +137,7 @@ npm start
 
 ```bash
 npm install        # 安装开发依赖（仅 electron + electron-builder）
-npm run verify     # 运行四套无界面自检（扩展名 25 项 / 转换层 39 项 / 渲染层 58 项 / 接线安全）
+npm run verify     # 运行四套无界面自检（扩展名 25 项 / 转换层 39 项 / 渲染层 61 项 / 接线安全）
 npm run build      # 产出安装版 + 便携版到 release-dist/
 ```
 

@@ -348,10 +348,9 @@
       pointer-events: auto;
       text-align: center;
       padding: 40px;
-      -webkit-app-region: drag;
-    }
-
-    #empty-state .empty-actions {
+      /* 不能在这里用 -webkit-app-region: drag：空状态铺满整窗（inset:0），整窗的 OS 级拖拽区会盖住
+         右上角标题栏的最小化/最大化/关闭按钮（Windows 命中测试返回 HTCAPTION，点击被当成拖窗口吞掉）。
+         窗口拖拽改由 renderer.js 用 pointer 事件实现（与标题栏、视频画面同一套）。 */
       -webkit-app-region: no-drag;
     }
 

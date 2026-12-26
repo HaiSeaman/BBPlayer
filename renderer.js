@@ -373,6 +373,8 @@ function applyCoverGlow(imgEl) {
 // 切换进入音乐模式：显示效果层、铺设画布、隐藏音频无意义的按钮、异步加载封面
 async function enterMusicMode(filePath, displayName) {
   isMusicMode = true;
+  // 音乐模式不显示外挂字幕：进入时立刻收起可能已经渲染出来的字幕（如无画面音轨的 mp4 + 同名 srt）
+  renderSubtitlesAt(video.currentTime);
   // 保底：频谱依赖 analyserNode（由音频增益管线创建）。正常路径下播放时已惰性建好，
   // 这里再确认一次，避免"管线尚未建立 → 频谱画不出来且不会自动重试"的死角。
   ensureAudioPipeline();
@@ -530,7 +532,7 @@ function loadHistory() {
     const raw = JSON.parse(localStorage.getItem(HISTORY_KEY) || '{}');
     const out = {};
     for (const [key, val] of Object.entries(raw)) {
-      if (val && typeof val === 'object' && typeof val.t === 'number') {
+      if (val && typeof val === 'object' && typeof val.t === 'number' && Number.isFinite(val.t) && val.t >= 0) {
         out[key] = val;
       }
     }
@@ -719,6 +721,7 @@ async function loadAndPlayVideo(filePathOrFile) {
   // 期间旧片的定时器若照旧触发，就会对旧片白跑一次完整重编码，甚至把正在加载的新片劫持掉。
   if (noPictureTimer) { clearTimeout(noPictureTimer); noPictureTimer = null; }
   if (audioCheckTimer) { clearTimeout(audioCheckTimer); audioCheckTimer = null; }
+  clearPendingVideoClick(); // 旧视频画面上挂起的 250ms 单击不能落到刚切的新片上
   pendingRestoreTime = 0;
 
   let targetSrc = '';
@@ -921,6 +924,7 @@ async function checkAndAutoLoadSubtitles(basePath) {
   );
   if (currentFilePath !== videoKey) return;
   if (manualSubtitleFor && manualSubtitleFor === currentFilePath) return;
+  if (isMusicMode) return; // 已判定为纯音频音乐模式：不挂字幕、不弹"已自动载入字幕"提示
   const text = texts.find(Boolean);
   if (text) {
     parseAndApplySubtitle(text);
@@ -948,7 +952,7 @@ function checkHistoryResume(pathKey) {
   if (!pathKey) return;
   const history = loadHistory();
   const saved = history[pathKey];
-  if (saved && saved.t >= 5) {
+  if (saved && Number.isFinite(saved.t) && saved.t >= 5) {
     // 过滤播放已接近完结 (剩余 < 8s 或进度 > 95%) 的记录，避免进入即结束
     if (video.duration && (video.duration - saved.t < 8 || saved.t / video.duration > 0.95)) {
       hideResumeToast();
@@ -1090,16 +1094,21 @@ function loadDraggedSubtitle(file, forVideoKey) {
         if (text) pendingDropSubtitles.set(forVideoKey, text);
         else showToast('读取字幕文件失败');
         tryApplyPendingDropSubtitle();
-      } else if (text && startVideoPath === currentFilePath) {
-        // 仅拖字幕：解码期间没换片才应用（换了就丢弃，绝不挂到新视频上）
-        manualSubtitleFor = currentFilePath; // 手动拖入优先
-        parseAndApplySubtitle(text);
-        showToast('已加载拖入的字幕');
+      } else if (startVideoPath === currentFilePath) {
+        if (text) {
+          // 仅拖字幕：解码期间没换片才应用（换了就丢弃，绝不挂到新视频上）
+          manualSubtitleFor = currentFilePath; // 手动拖入优先
+          parseAndApplySubtitle(text);
+          showToast('已加载拖入的字幕');
+        } else {
+          showToast('读取字幕文件失败'); // 文件为空/解码不出文字也要有反馈，不能静默无反应
+        }
       }
     });
   }).catch((err) => {
     console.warn('读取拖入字幕失败:', err);
-    if (!forVideoKey) showToast('读取字幕文件失败');
+    // 混拖（视频+字幕）时 forVideoKey 有值、startVideoPath 为 null；纯拖字幕期间换片则静默丢弃
+    if (forVideoKey || startVideoPath === currentFilePath) showToast('读取字幕文件失败');
   });
 }
 
@@ -1413,6 +1422,7 @@ if (historyViewBtn) {
 // 将播放器重置为空状态（播放列表由调用方清空）
 function resetPlayerToEmpty() {
   clearAutoNextTimer(); // 挂起的"1秒后自动切集"必须作废，防止清空后误播新加入的视频
+  clearPendingVideoClick();
   loadSequence++; // 作废所有挂起的异步加载：await prepareMedia（取播放地址，可能含转码）期间清空播放器，旧调用不得回填（防止"清空后旧视频复活"）
   currentPlaylistIndex = -1;
   lastLoadedPlaylistIndex = -1;
@@ -1657,6 +1667,14 @@ function updatePlayPauseUI(isPlaying) {
   }
 }
 
+// 清除画面单击挂起的 250ms 播放/暂停切换计时器
+function clearPendingVideoClick() {
+  if (clickTimer) {
+    clearTimeout(clickTimer);
+    clickTimer = null;
+  }
+}
+
 function togglePlayPause() {
   if (!isVideoLoaded) return;
   if (video.paused) {
@@ -1752,10 +1770,7 @@ if (video) {
   bindWindowDrag(video, {
     onPointerDown: () => {
       // 清掉上一次单击挂起的 250ms 延时（双击全屏前会先到一次 pointerdown）
-      if (clickTimer) {
-        clearTimeout(clickTimer);
-        clickTimer = null;
-      }
+      clearPendingVideoClick();
     },
     onPointerUp: (dragged) => {
       // 纯粹的左键单击（未拖拽）：延时 250ms 触发播放/暂停，给双击全屏留出取消窗口
@@ -2353,7 +2368,7 @@ let lastRenderedSubText = null;
 
 function renderSubtitlesAt(currentTime) {
   if (!customSubtitle) return;
-  if (!currentSubtitleData || currentSubtitleData.length === 0 || !isSubtitleVisible) {
+  if (isMusicMode || !currentSubtitleData || currentSubtitleData.length === 0 || !isSubtitleVisible) {
     if (!customSubtitle.classList.contains('hidden')) {
       customSubtitle.classList.add('hidden');
       lastRenderedSubText = null;
@@ -2659,13 +2674,16 @@ if (videoContainer) {
         e.target.closest('#playlist-panel') || e.target.closest('#resume-toast') ||
         e.target.closest('#empty-state') || e.target.closest('#global-toast')) return;
     // 取消待触发的单击播放，避免双击时播放状态被翻转
-    if (clickTimer) {
-      clearTimeout(clickTimer);
-      clickTimer = null;
-    }
+    clearPendingVideoClick();
     toggleFullscreen();
   });
 }
+
+// 若在画面单击挂起的 250ms 内按住了画面以外的区域（播放键/列表/进度条/标题栏等），作废这次画面单击，
+// 否则延迟回调会在新操作之后额外翻转一次播放状态（表现为刚点播放又被暂停）。
+window.addEventListener('pointerdown', (e) => {
+  if (video && e.target !== video) clearPendingVideoClick();
+}, true);
 
 // 快捷键
 window.addEventListener('keydown', (e) => {
@@ -2902,6 +2920,14 @@ if (videoContainer) {
 // 与视频画面共用 bindWindowDrag 同一套拖拽实现（4px 阈值 + rAF 合帧 + 失焦兜底清理）。
 // 背景：OS 级拖拽区（app-region:drag）会吞掉鼠标事件（Windows 下视为 HTCAPTION），
 // 导致顶部热区唤出、悬停保持显示、停放不收起全部失效；改用 JS 拖拽后行为确定化。
+// 空状态背景也能拖动窗口：与标题栏/视频画面共用同一套 JS 拖拽实现。
+// 不能用 OS 级 -webkit-app-region: drag（空状态铺满整窗，会把右上角窗口按钮的点击当成拖标题栏吞掉）。
+if (emptyState) {
+  bindWindowDrag(emptyState, {
+    onPointerDown: (e) => !e.target.closest('.empty-actions')
+  });
+}
+
 if (titleBar) {
   bindWindowDrag(titleBar, {
     // 窗口按键区（最小化/最大化/关闭）不拖拽：按键自带 click 行为

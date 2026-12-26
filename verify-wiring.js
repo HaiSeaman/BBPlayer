@@ -195,6 +195,18 @@ assert.deepStrictEqual(missingRefs, [], `index.html 引用了不存在的文件:
   // 空状态必须自带主题底色（否则浅色主题的深色文字叠在纯黑 video 上看不见）
   assert.ok(/#empty-state\s*\{[\s\S]{0,260}background-color:\s*var\(--bg-obsidian\)/.test(htmlSrc),
     '#empty-state 必须铺满并带主题底色（浅色主题下空状态文字不能叠在纯黑 video 上）');
+  // 空状态铺满整窗，绝不能带 OS 级 -webkit-app-region: drag：实测（WM_NCHITTEST）它会盖住
+  // 标题栏的 no-drag，让右上角最小化/最大化/关闭命中成 HTCAPTION（点击被吞、窗口按钮全失效）。
+  // 拖拽必须走 renderer.js 的 bindWindowDrag（并与 .empty-actions 排除按钮区）。
+  const emptyStateRule = /#empty-state\s*\{([\s\S]*?)\}/.exec(htmlSrc);
+  assert.ok(emptyStateRule, '必须能找到 #empty-state 的 CSS 规则块');
+  const emptyStateDecls = emptyStateRule[1].replace(/\/\*[\s\S]*?\*\//g, ''); // 去注释只看真实声明
+  assert.ok(/-webkit-app-region:\s*no-drag/.test(emptyStateDecls),
+    '#empty-state 必须为 no-drag（整窗 drag 会吞掉标题栏窗口按钮点击）');
+  assert.ok(!/-webkit-app-region:\s*drag\b/.test(emptyStateDecls),
+    '#empty-state 规则内不得出现 -webkit-app-region: drag（会让右上角窗口按钮点不动）');
+  assert.ok(/bindWindowDrag\(emptyState,\s*\{[\s\S]{0,200}empty-actions/.test(renSrc),
+    '空状态背景必须用 bindWindowDrag 拖窗，并排除 .empty-actions 按钮区');
   // 减少动态效果时必须限制无限动画只跑一次，否则 0.01ms 无限循环会每帧乱跳
   assert.ok(/animation-iteration-count:\s*1\s*!important/.test(htmlSrc),
     'prefers-reduced-motion 必须把 animation-iteration-count 压到 1（避免无限动画被加速成逐帧乱跳）');

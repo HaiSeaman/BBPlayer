@@ -6,7 +6,7 @@
 ![JavaScript](https://img.shields.io/badge/JavaScript-ES6+-F7DF1E?style=for-the-badge&logo=javascript&logoColor=black)
 ![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?style=for-the-badge&logo=windows&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)
-![Version](https://img.shields.io/badge/Version-1.10.2-ff3b4e?style=for-the-badge)
+![Version](https://img.shields.io/badge/Version-1.10.3-ff3b4e?style=for-the-badge)
 
 **A pure, lightweight, high-polish borderless media player for Windows**
 
@@ -33,7 +33,7 @@ It follows a **"Quiet Glass"** design philosophy: the player UI gets out of the 
 ### 🖥️ Player Experience
 - **Borderless frameless window** with a fully transparent titlebar — text and buttons stay readable over any video frame thanks to adaptive text shadows.
 - **Smart auto-hiding UI**: titlebar and control dock slide in from hotzones and hide instantly when the mouse leaves; a 3-second idle timer kicks in during playback. Empty state keeps window buttons always available.
-- **Drag-to-move window** on both the video surface and the titlebar (single click = play/pause, double click = fullscreen; double-click the titlebar = maximize/restore).
+- **Drag-to-move window** on the video surface, titlebar, and empty-state background (single click = play/pause, double click = fullscreen; double-click the titlebar = maximize/restore).
 - **Aspect-ratio auto-fit**: the window locks to the video's resolution to eliminate black bars; manually resizing unlocks it.
 - **Rainbow brand identity**: gradient play-triangle app icon (taskbar, EXE, and all file associations), rainbow progress bar with a fixed color band, and a transparent play/pause button with a gradient glyph.
 - **Lighter startup**: no FFmpeg probe or audio-engine creation during startup, cache cleanup and update checks deferred, and the audio pipeline is only built on first play/volume change with the saved volume applied directly.
@@ -133,7 +133,7 @@ npm start
 
 ```bash
 npm install        # install dev dependencies (electron + electron-builder only)
-npm run verify     # run 4 headless checks (25 extensions / 39 converter / 58 renderer / wiring & security)
+npm run verify     # run 4 headless checks (25 extensions / 39 converter / 61 renderer / wiring & security)
 npm run build      # produce installer + portable exe into release-dist/
 ```
 

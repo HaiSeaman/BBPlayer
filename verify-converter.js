@@ -209,6 +209,9 @@ ok('输入文件本身的错误要能被识别（不再换 4 个编码器白跑�
   assert.strictEqual(converter.looksLikeInputError('Error opening input files: No such file or directory'), true);
   assert.strictEqual(converter.looksLikeInputError('moov atom not found'), true);
   assert.strictEqual(converter.looksLikeInputError('Driver does not support the required nvenc API version'), false);
+  // 缺解码器不是"换编码器就能好"的错：必须直接失败，否则快速失败会被 <3s 重试分支白跑 5 个编码器
+  assert.strictEqual(converter.looksLikeInputError('Decoder (codec ra_144) not found'), true,
+    '缺解码器必须归入不可重试的输入错误（与 looksLikeEncoderFailure 口径一致）');
 });
 
 ok('产物空间估算要贴合真实体积（旧公式把 20GB 的 VOB 判成"需要 30GB"而拒绝转换）', () => {
@@ -418,6 +421,8 @@ if (!fs.existsSync(ffmpegPath)) {
         assert.ok(progCalls.some(c => Number.isFinite(c.percent)), '转码必须上报带数字百分比的进度');
         assert.ok(progCalls.some(c => c.stage === undefined && Number.isFinite(c.percent)),
           '转换阶段必须通过 -progress 输出真实进度（只有 prepare/decided 不算）');
+        assert.ok(progCalls.some(c => c.stage === undefined && c.tier === 'transcode'),
+          '真实进度事件必须带上档位（否则界面长转码期间会丢失"重新编码/换容器/换音频"档位文案）');
         passed++;
         console.log(`[通过] 进度上报（自带样本）：收到 ${progCalls.length} 次进度回调`);
       } else {
