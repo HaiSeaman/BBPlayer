@@ -81,6 +81,8 @@ preload（沙箱无法 require 本地模块）与渲染进程经 IPC `app:getVid
 - **统一契约**：左键 `pointerdown` 起手记录屏幕坐标，位移 >4px 确认为拖拽
   （经 IPC `window-move` 让主进程移动，rAF 合帧每帧至多同步一次）；
   `pointerup`/`pointercancel`/窗口 `blur`（Alt-Tab）均兜底清理监听器，防累积；
+  `v1.11.1` 起同时记录 `rafId`：正常 `pointerup` 若仍有待发帧则取消 `rAF` 后同步补发末尾位移，
+  `pointercancel`/`blur` 则直接取消挂起帧，避免松手或切窗后异步多挪一下；
 - **回调注入差异**：`onPointerDown(e)` 返回 false 可否决本次按下（标题栏用它排除
   `.window-controls` 按键区，空状态背景排除 `.empty-actions` 按钮区）；`onPointerUp(dragged)`
   左键释放回调（dragged=是否发生了拖拽）；
@@ -303,13 +305,20 @@ UTF-8/UTF-16LE/UTF-16BE BOM 识别 → UTF-8 `fatal:true` 严格解码（非法�
    消息，渲染进程按 `isMusicMode` 决策：**视频暂停、纯音频继续后台播放**
    （`backgroundThrottling: false` 保证后台不卡顿）。
 4. **second-instance 唤起**：运行中再次双击 exe（无文件参数）时 `showMainWindow()` 恢复/前置主窗口。
-5. **窗口状态**：仅主窗口持久化窗口状态；落盘使用 `win.getNormalBounds()`（最大化时取恢复后边界）
-   + `maximized` 标志，启动时恢复最大化，避免"伪最大化"占满工作区；平时防抖保存走异步
-   `fs.promises.writeFile`（`writeWindowState(false)`），仅关闭窗口前同步刷盘保底（`writeWindowState(true)`）；
-   程序化自动贴合（`resize-window-to-video` 的 `setSize`/`setPosition`）分别经 `programmaticResizeTargets`
-   与 `programmaticMoveTargets`（WeakMap 记录目标坐标/尺寸，在 ±2px 误差内一次性消费，最大化/还原时清零）
-   精准豁免，不再用固定时间窗吞掉紧随其后的用户手动拖拽；竖屏窗口增设 `minHeight = 320` 兜底保护，
-   多显示器合并区域新增 `cachedDisplayUnion` 懒缓存（仅显示器插拔或指标变更时失效）。
+5. **窗口状态与高 DPI 基准尺寸（v1.11.1 加固）**：仅主窗口持久化窗口状态；位置在最大化/最小化时
+   取 `win.getNormalBounds()`（常规态取 `win.getBounds()`），宽高优先取主进程维护的
+   `windowLogicalSizes`（WeakMap），再附 `maximized` 标志，启动时恢复最大化，避免"伪最大化"占满工作区
+   与非整数缩放下重启涨 1–2px（Electron `#55245`）；平时防抖保存走异步 `fs.promises.writeFile`
+   （`writeWindowState(false)`），仅关闭窗口前同步刷盘保底（`writeWindowState(true)`）；
+   全仓 `main.js` 已禁用 `win.setPosition()`（Electron `v44.7.0` 内部调用 `SetBounds(pos, GetSize())`
+   在 125%/150%/175% 下会导致尺寸滚雪球变大，详见 Issue `#1`），拖动 `window-move`、换片贴合
+   `resize-window-to-video` 与弹窗级联偏移统一改为使用基准宽高调用 `win.setBounds()`；
+   程序化自动贴合（合并为单次 `setBounds`）分别经 `programmaticResizeTargets` 与
+   `programmaticMoveTargets`（WeakMap 一次性消费，resize 容差 `DPI_JITTER_TOLERANCE = 3px`、move `±2px`，
+   最大化/还原时清零）精准豁免；`userResizingWindows` 与 `inProgrammaticMove`（WeakSet）配合 `resize`/`resized`
+   全窗口共用监听，既过滤同步/异步 1–3px 高 DPI 假抖动，又精确保留手动微调 1px 与 `Win+方向键` 分屏；
+   竖屏窗口增设 `minHeight = 320` 兜底保护，多显示器合并区域新增 `cachedDisplayUnion` 懒缓存
+   （仅显示器插拔或指标变更时失效）。
 
 ---
 
@@ -623,6 +632,47 @@ npm run verify
 ---
 
 ## 三、版本变更明细
+
+### v1.11.1——修复高 DPI 拖窗越变越大（Issue #1）与窗口边界稳定性加固
+
+> 本节记录 v1.11.1 相对 v1.11.0 的全部改动，对应 GitHub Issue [#1](https://github.com/HaiSeaman/BBPlayer/issues/1)（`Window gradually grows while being dragged at DPI scaling above 100%`）。**无存储格式变化**，覆盖安装即可，设置 / 播放列表 / 观看历史全部保留。转换缓存上限维持 **20GB**。
+
+#### A. 问题复核与根因纠偏（对应 Issue #1）
+- **反馈现象**：Windows 显示缩放大于 100%（尤其是 125% / 150% / 175%）时，拖动 BBPlayer 无边框窗口，窗口会逐渐变大；100% 缩放下不复现。
+- **与原推测的差异核实**：
+  1. 渲染进程 `bindWindowDrag()`（`renderer.js`）仅在 `pointerdown` 读取一次 `window.screenX / screenY`，拖动过程中始终用 `initialWinX + dx` 计算目标坐标，**并非**每帧重读窗口位置累加误差。
+  2. 真正的主根因在 Electron `v44.7.0`：`shell/browser/native_window.cc:341-343` 中 `NativeWindow::SetPosition(pos)` 实际执行 `SetBounds(gfx::Rect(pos, GetSize()), animate)`，并非仅改坐标（`SWP_NOSIZE`）；在非整数缩放下，经过 `WinFrameView::RestoredFrameBorderInsets()` 与 Chromium `ScreenWin` 的 `ScaleToEnclosingRect` 往返取整（常规误差 0–2px，对应 Electron `#48247` / `#55245`），即使不锁 `setAspectRatio` 也会在持续拖动时滚雪球膨胀；100% 与 200% 整数倍缩放下保持稳定。
+
+#### B. 主进程核心改动与新增机制（`main.js`）
+- **新增基准逻辑尺寸与状态隔离机制**：
+  - `windowLogicalSizes`（WeakMap）：记录每个窗口应保持的基准逻辑宽高 `{ w, h }`，建窗时按 `initWidth / initHeight` 初始化；
+  - `userResizingWindows`（WeakSet）：记录正在手动拖拽窗口边框缩放的状态（`will-resize` 添加、`resized` 移除，并在 `window-move`、`resize-window-to-video`、`maximize`、`unmaximize`、`enter-full-screen`、`leave-full-screen` 兜底清除，防 `Esc` 取消缩放后残留）；
+  - `inProgrammaticMove`（WeakSet）：包裹 `window-move` 与弹窗级联偏移的同步 `win.setBounds()`，挡住调用栈内同步触发的虚假 `resize`；
+  - `DPI_JITTER_TOLERANCE = 3`：非手动缩放期间过滤 `≤ 3px` 的高 DPI 往返舍入抖动（模拟 1.25/1.5/1.75 常规误差为 `[0, 2]`，留 1px 余量）；
+  - 辅助函数 `isNormalWindowState(win)` 与 `getStableWindowSize(win)`（缓存异常缺失时回退 `win.getSize()` 并按 `MIN_WINDOW_WIDTH / MIN_WINDOW_HEIGHT` 兜底）。
+- **彻底移除 `win.setPosition()`（3 处全部替换为固定基准宽高 + `win.setBounds()`）**：
+  1. `window-move`：移除每帧 `win.getBounds()` 调用，改用 `getStableWindowSize(win)` 做屏幕并集边界夹紧并调用 `win.setBounds({ x, y, width: w, height: h })`；同时补充 `win.isMinimized()` 拦截。
+  2. `resize-window-to-video`：将 `win.setSize()` + `win.setPosition()` 两步合并为单次 `win.setBounds()`（先更新 `windowLogicalSizes`，不包裹 `inProgrammaticMove`，确保 `resize` 正常消费 `programmaticResizeTargets` 避免目标残留）；同时用 `getStableWindowSize(win)` 判断 `needResize`。
+  3. 新窗口弹窗级联偏移（`!isMain`）：改用 `getStableWindowSize(win)` 与 `inProgrammaticMove` 包裹的 `win.setBounds()`。
+- **全窗口共享监听**：`resize` / `resized` / `maximize` / `unmaximize` / `enter-full-screen` / `leave-full-screen` 的基准尺寸同步与标记清理对主窗口与弹窗同时生效；`Win+方向键` 分屏等明显变化立即更新，`resized` 松手时即使只改 1px 也会精确写入并触发主窗口保存；`resize` 中 `programmaticResizeTargets` 容差对齐为 `DPI_JITTER_TOLERANCE`（3px）。
+- **防重启膨胀（`writeWindowState`）**：最大化/最小化仍走 `win.getNormalBounds()`、常规态位置仍走 `win.getBounds()`，但宽高优先取 `windowLogicalSizes`（避免对应 Electron `#55245` 的每次重开软件涨 1–2px）。
+
+#### C. 全量审查额外发现并修复的 3 处边界 Bug
+1. **最小化期间 `resize-window-to-video` 误用占位坐标（`main.js`）**：拦截条件补入 `win.isMinimized()`，避免将 Windows 最小化占位坐标（`-32000`）喂给 `setBounds` 或污染基准尺寸，仅保留比例锁。
+2. **弹窗（`!isMain`）最大化/还原未清理缩放标记（`main.js`）**：将 `maximize` / `unmaximize` 的 `userResizingWindows` 与 `programmaticResizeTargets` 清理移至主窗口/弹窗共用块。
+3. **拖拽松手/失焦未取消挂起动画帧（`renderer.js`）**：`bindWindowDrag()` 新增 `rafId` 与 `cancelPendingMove()`——正常 `pointerup` 时取消挂起 `rAF` 并同步补发末尾位移，`pointercancel` / `blur`（Alt-Tab）时直接取消挂起帧，避免松手或切窗后异步多挪一下。
+
+#### D. 测试契约与文档同步
+- **`verify-wiring.js`**：新增静态防回退契约——禁止 `main.js` 代码中出现 `.setPosition(`，强制保留 `windowLogicalSizes` / `userResizingWindows` / `inProgrammaticMove` / `getStableWindowSize`，并核查 `window-move` 使用 `win.setBounds(` 且不重读 `win.getBounds(`。
+- **文档与版本号**：版本号同步为 `1.11.1`（`package.json` / `package-lock.json` / `README.md` / `README_CN.md` 徽标），更新本开发者文档第 2 节、第 13.5 节与本节，新增 `docs/RELEASE-NOTES-1.11.1.md` 与 `docs/RELEASE-NOTES-1.11.1-EN.md`。
+- **验证结果**：`node --check` 通过 `main.js` / `renderer.js`；Node `vm` 真实执行 `main.js` 模拟 32 位浮点 `ScaleToEnclosingRect` 通过 16 项断言（含正反对照：旧 `setPosition` 在 1.75 缩放拖动 30 帧膨胀至 `1046×703`，新方案 60 帧稳住不涨）；`bindWindowDrag` `rAF` 取消/补发无界面验证通过；`npm run verify` 全绿（25 项扩展名、39 项转换层、68 项渲染层、端到端接线对账）。
+- **未验证说明**：按项目铁律未启动可见 GUI 窗口在真实 125%/150%/175% 与双屏混合 DPI 硬件上人工拖测；`setAspectRatio` 在 Windows 实机拖动时是否还有额外交互影响仍待真机确认。
+
+#### E. 发布物
+- `docs/RELEASE-NOTES-1.11.1.md` 与 `docs/RELEASE-NOTES-1.11.1-EN.md` 中英文版发布说明；
+- `BBPlayer Setup 1.11.1.exe`（NSIS 安装版）与 `BBPlayer 1.11.1.exe`（便携版），由打包流程产出。
+
+---
 
 ### v1.11.0——更新机制重构为网页手动更新 + 全模块审查优化与缺陷修复
 

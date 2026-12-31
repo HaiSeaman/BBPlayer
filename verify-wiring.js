@@ -226,6 +226,18 @@ assert.deepStrictEqual(missingRefs, [], `index.html 引用了不存在的文件:
     '历史视图必须走列表容器单一事件委托（dataset.historyPath）');
   const writeSyncCount = (mainSrc.match(/writeFileSync\(/g) || []).length;
   assert.ok(writeSyncCount <= 1, `主进程只允许关窗时窗口状态同步落盘（writeFileSync 至多 1 处），实际 ${writeSyncCount} 处`);
+  // Issue #1：禁止回退为 win.setPosition（Electron v44.7.0 内部调 SetBounds(pos, GetSize())，非整数 DPI 会越拖越大）
+  const mainCodeNoComments = mainSrc.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+  assert.ok(!/\.setPosition\s*\(/.test(mainCodeNoComments),
+    'main.js 不得再调用 win.setPosition（会触发非整数 DPI 下尺寸累积变大，统一用基准宽高 + setBounds）');
+  for (const sym of ['windowLogicalSizes', 'userResizingWindows', 'inProgrammaticMove', 'getStableWindowSize']) {
+    assert.ok(mainCodeNoComments.includes(sym), `main.js 必须保留基准尺寸防漂移机制符号: ${sym}`);
+  }
+  const moveIdx = mainCodeNoComments.indexOf("ipcMain.on('window-move'");
+  assert.ok(moveIdx > 0, '必须能找到 window-move 处理器');
+  const moveBody = mainCodeNoComments.slice(moveIdx, moveIdx + 900);
+  assert.ok(!/win\.getBounds\s*\(/.test(moveBody) && /win\.setBounds\s*\(/.test(moveBody),
+    'window-move 必须使用基准宽高调用 setBounds，不得每帧重读 win.getBounds()');
 }
 
 console.log(`[OK] 端到端接线对账通过：打包清单 ${REQUIRED_IN_PACKAGE.length} 个必需文件齐全；` +

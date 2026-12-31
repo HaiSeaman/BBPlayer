@@ -1774,6 +1774,7 @@ function bindWindowDrag(el, { onPointerDown, onPointerUp } = {}) {
     const initialWinY = window.screenY;
     let dragging = false;
     let rafPending = false;
+    let rafId = null;
     let dragTarget = { x: 0, y: 0 };
 
     const onMove = (moveEv) => {
@@ -1786,12 +1787,21 @@ function bindWindowDrag(el, { onPointerDown, onPointerUp } = {}) {
         dragTarget = { x: initialWinX + dx, y: initialWinY + dy };
         if (!rafPending) {
           rafPending = true;
-          requestAnimationFrame(() => {
+          rafId = requestAnimationFrame(() => {
             rafPending = false;
+            rafId = null;
             window.electronAPI.moveWindow(dragTarget);
           });
         }
       }
+    };
+
+    const cancelPendingMove = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      rafPending = false;
     };
 
     const cleanup = () => {
@@ -1803,6 +1813,11 @@ function bindWindowDrag(el, { onPointerDown, onPointerUp } = {}) {
 
     const onUp = () => {
       cleanup();
+      if (rafPending) {
+        // 正常松手前若仍有待发送的最后一帧，取消 rAF 后同步补发，既不丢末尾位移也不在松手后异步乱跳
+        cancelPendingMove();
+        if (dragging) window.electronAPI.moveWindow(dragTarget);
+      }
       if (dragging) {
         // 拖拽结束后浏览器仍会补发 click / dblclick：捕获阶段一次性吞掉，
         // 防止连续拖两次标题栏/画面被误判成双击最大化或全屏
@@ -1818,6 +1833,7 @@ function bindWindowDrag(el, { onPointerDown, onPointerUp } = {}) {
     };
 
     const onCancel = () => {
+      cancelPendingMove();
       dragging = false;
       cleanup();
     };

@@ -149,21 +149,49 @@ function loadWindowState() {
 // 避免最大化/Win+方向键分屏等不触发 will-resize 的系统事件长期被误跳过不落盘。
 const programmaticResizeTargets = new WeakMap();
 
-// 记录"程序化挪窗"的目标坐标（win → {x, y}）：换片自动贴合时若窗口贴边会 setPosition 把它挪回屏内，
+// 记录"程序化挪窗"的目标坐标（win → {x, y}）：换片自动贴合时若窗口贴边会挪回屏内，
 // 这次挪动同样不该写进窗口状态记忆 —— 否则 writeWindowState 会把"程序化贴合出的尺寸+位置"整体落盘，
 // 绕过上面 resize 那条保护。move 事件到达时按目标坐标核对：一致就是这次程序化挪动，跳过保存；
 // 不一致（用户已改过）则照常记录。只消费一次，避免影响后续用户手动移动。
 const programmaticMoveTargets = new WeakMap();
+
+// 记录每个窗口的"基准逻辑宽高"（win → {w, h}）：
+// Electron v44.7.0 的 win.setPosition(x, y) 内部实际调用 SetBounds(pos, GetSize())，
+// 非整数 DPI（125%/150%/175%）下 GetBounds/SetBounds 往返会经 Chromium ScaleToEnclosingRect
+// 向上取整（实测常规误差 0~2px），持续拖动或重启就会滚雪球变大（Electron #48247/#55245）。
+// 拖动/贴合/落盘统一以此基准尺寸为准，切断"读回脏尺寸 → 再写回"的反馈循环。
+const windowLogicalSizes = new WeakMap();
+// 标记用户正在手动拖拽窗口边缘缩放（will-resize → resized），确保手动只改 1~3px 也能精确记录
+const userResizingWindows = new WeakSet();
+// 标记正在执行 window-move 的同步 setBounds，挡住期间被虚假触发的 resize 事件
+const inProgrammaticMove = new WeakSet();
+// 非手动缩放期间过滤高 DPI 往返舍入抖动的容差（px）：1.25/1.5/1.75 常规模拟误差 [0, 2]，留 1px 余量
+const DPI_JITTER_TOLERANCE = 3;
+
+function isNormalWindowState(win) {
+  return !!(win && !win.isDestroyed() && !win.isMaximized() && !win.isMinimized() && !win.isFullScreen());
+}
+
+function getStableWindowSize(win) {
+  const saved = windowLogicalSizes.get(win);
+  if (saved && saved.w > 0 && saved.h > 0) return saved;
+  const [w, h] = win.getSize();
+  const size = { w: Math.max(MIN_WINDOW_WIDTH, w), h: Math.max(MIN_WINDOW_HEIGHT, h) };
+  windowLogicalSizes.set(win, size);
+  return size;
+}
 
 // 播放器窗口工厂：主窗口与"新窗口"弹窗共用同一套无边框窗口/事件逻辑。
 // isMain 决定是否记忆窗口状态；initialFile 为弹窗指定立即播放的文件。
 function createPlayerWindow(options = {}) {
   let { isMain = false, initialFile = null } = options;
   const savedState = isMain ? loadWindowState() : null;
+  const initWidth = (savedState && savedState.width) || 1000;
+  const initHeight = (savedState && savedState.height) || 650;
 
   const win = new BrowserWindow({
-    width: (savedState && savedState.width) || 1000,
-    height: (savedState && savedState.height) || 650,
+    width: initWidth,
+    height: initHeight,
     x: savedState ? savedState.x : undefined,
     y: savedState ? savedState.y : undefined,
     minWidth: MIN_WINDOW_WIDTH,
@@ -185,16 +213,24 @@ function createPlayerWindow(options = {}) {
     }
   });
 
+  windowLogicalSizes.set(win, { w: initWidth, h: initHeight });
+
   // 新窗口默认在主窗口右下 40px 级联偏移，避免与主窗口完全重叠；
-  // 钳制在所在显示器工作区内，防止主窗口靠边/最大化时把新窗口挤出屏幕
+  // 钳制在所在显示器工作区内，防止主窗口靠边/最大化时把新窗口挤出屏幕。
+  // 改用基准宽高调用 setBounds，避免 setPosition 内部重读 GetSize() 触发 DPI 舍入。
   if (!isMain) {
     const ref = (mainWindow && !mainWindow.isDestroyed()) ? mainWindow.getBounds() : null;
     if (ref) {
-      const [w, h] = win.getSize();
+      const { w, h } = getStableWindowSize(win);
       const wa = screen.getDisplayMatching(ref).workArea;
       const x = Math.max(wa.x, Math.min(ref.x + 40, wa.x + wa.width - Math.min(w, wa.width)));
       const y = Math.max(wa.y, Math.min(ref.y + 40, wa.y + wa.height - Math.min(h, wa.height)));
-      win.setPosition(Math.round(x), Math.round(y));
+      inProgrammaticMove.add(win);
+      try {
+        win.setBounds({ x: Math.round(x), y: Math.round(y), width: w, height: h });
+      } finally {
+        inProgrammaticMove.delete(win);
+      }
     }
   }
 
@@ -250,17 +286,31 @@ function createPlayerWindow(options = {}) {
     }
   });
 
-  // 用户手动拖拽窗口边缘时解除视频宽高比锁定（程序化 setSize 不触发 will-resize，
+  // 用户手动拖拽窗口边缘时解除视频宽高比锁定（程序化 setBounds 不触发 will-resize，
   // 因此换片自动贴合不受影响）；下次加载新视频时会重新锁定。
-  // 同时清除程序化目标尺寸登记，确保用户手势缩放可写入窗口状态记忆
+  // 同时标记手动缩放状态并清除程序化目标尺寸登记，确保用户手势缩放可写入基准尺寸与窗口状态记忆。
   win.on('will-resize', () => {
     if (win && !win.isDestroyed()) {
+      userResizingWindows.add(win);
       programmaticResizeTargets.delete(win);
       win.setAspectRatio(0);
     }
   });
 
+  // 全屏/最大化/还原时清理可能残留的手动缩放标记与程序化缩放目标（主窗口与弹窗共用）
+  win.on('enter-full-screen', () => userResizingWindows.delete(win));
+  win.on('leave-full-screen', () => userResizingWindows.delete(win));
+  win.on('maximize', () => {
+    userResizingWindows.delete(win);
+    programmaticResizeTargets.delete(win);
+  });
+  win.on('unmaximize', () => {
+    userResizingWindows.delete(win);
+    programmaticResizeTargets.delete(win);
+  });
+
   // 仅主窗口记忆窗口大小/位置（弹窗每次级联展开，不做持久化）
+  let scheduleStateSave = null;
   if (isMain) {
     // 窗口大小/位置变化时保存状态（防抖，全屏时不记录）。
     // 最大化/最小化时落盘 getNormalBounds()（恢复后的正常边界）：最大化时避免"伪最大化"占满屏幕，
@@ -271,7 +321,12 @@ function createPlayerWindow(options = {}) {
     const writeWindowState = (sync = false) => {
       if (!win || win.isDestroyed() || win.isFullScreen()) return;
       try {
-        const bounds = (win.isMaximized() || win.isMinimized()) ? win.getNormalBounds() : win.getBounds();
+        const rawBounds = (win.isMaximized() || win.isMinimized()) ? win.getNormalBounds() : win.getBounds();
+        const stableSize = windowLogicalSizes.get(win);
+        // 宽高优先使用主进程维护的基准逻辑尺寸，避免非整数缩放下每次关开软件再涨 1-2px（Electron #55245）
+        const bounds = (stableSize && stableSize.w > 0 && stableSize.h > 0)
+          ? { x: rawBounds.x, y: rawBounds.y, width: stableSize.w, height: stableSize.h }
+          : rawBounds;
         const json = JSON.stringify({ ...bounds, maximized: win.isMaximized() });
         const version = ++stateWriteVersion;
         if (sync) {
@@ -287,24 +342,14 @@ function createPlayerWindow(options = {}) {
         // 忽略写入失败
       }
     };
-    const scheduleStateSave = () => {
+    scheduleStateSave = () => {
       if (!win || win.isDestroyed() || win.isFullScreen()) return;
       if (stateSaveTimer) clearTimeout(stateSaveTimer);
       stateSaveTimer = setTimeout(() => writeWindowState(false), 400);
     };
-    // resize 按程序化目标尺寸一次性消费核对（容忍 2px 高分屏舍入误差），其余尺寸变动（含手动、分屏）均落盘；
-    // maximize/unmaximize 也同步清掉残留目标并记录最大化标志。
-    win.on('maximize', () => { programmaticResizeTargets.delete(win); scheduleStateSave(); });
-    win.on('unmaximize', () => { programmaticResizeTargets.delete(win); scheduleStateSave(); });
-    win.on('resize', () => {
-      const target = programmaticResizeTargets.get(win);
-      if (target) {
-        programmaticResizeTargets.delete(win);
-        const [w, h] = win.getSize();
-        if (Math.abs(w - target.w) <= 2 && Math.abs(h - target.h) <= 2) return;
-      }
-      scheduleStateSave();
-    });
+    // maximize/unmaximize 记录最大化标志（标记清理已在全窗口监听中完成）
+    win.on('maximize', () => scheduleStateSave());
+    win.on('unmaximize', () => scheduleStateSave());
     win.on('move', () => {
       const target = programmaticMoveTargets.get(win);
       if (target) {
@@ -325,6 +370,46 @@ function createPlayerWindow(options = {}) {
       writeWindowState(true);
     });
   }
+
+  // 全窗口（含弹窗）同步基准逻辑尺寸：
+  // - resize：跳过 window-move 同步 setBounds 触发的假 resize；非手动缩放且波动 ≤ DPI_JITTER_TOLERANCE 视为舍入抖动，
+  //   既不污染基准尺寸也不触发主窗口多余落盘；分屏/贴靠/手动明显缩放则立即更新。
+  // - resized：Windows 下仅用户手动缩放松手时触发，无条件精确记下最终尺寸（哪怕只改了 1px）。
+  win.on('resize', () => {
+    if (!win || win.isDestroyed()) return;
+    if (inProgrammaticMove.has(win)) return;
+    const [w, h] = win.getSize();
+    const isNormal = isNormalWindowState(win);
+    const isUserResizing = userResizingWindows.has(win);
+    const prev = windowLogicalSizes.get(win);
+    const isSmallJitter = isNormal && !isUserResizing && prev &&
+      Math.abs(w - prev.w) <= DPI_JITTER_TOLERANCE && Math.abs(h - prev.h) <= DPI_JITTER_TOLERANCE;
+
+    if (isNormal && w >= MIN_WINDOW_WIDTH && h >= MIN_WINDOW_HEIGHT && !isSmallJitter) {
+      windowLogicalSizes.set(win, { w, h });
+    }
+    if (isMain && scheduleStateSave) {
+      const target = programmaticResizeTargets.get(win);
+      if (target) {
+        programmaticResizeTargets.delete(win);
+        if (Math.abs(w - target.w) <= DPI_JITTER_TOLERANCE && Math.abs(h - target.h) <= DPI_JITTER_TOLERANCE) return;
+      }
+      if (isSmallJitter) return;
+      scheduleStateSave();
+    }
+  });
+
+  win.on('resized', () => {
+    if (!win || win.isDestroyed()) return;
+    userResizingWindows.delete(win);
+    if (isNormalWindowState(win)) {
+      const [w, h] = win.getSize();
+      if (w >= MIN_WINDOW_WIDTH && h >= MIN_WINDOW_HEIGHT) {
+        windowLogicalSizes.set(win, { w, h });
+      }
+    }
+    if (isMain && scheduleStateSave) scheduleStateSave();
+  });
 
   return win;
 }
@@ -806,8 +891,8 @@ ipcMain.handle('resize-window-to-video', (event, payload) => {
 
   const aspectRatio = width / height;
 
-  // 如果窗口处于全屏或最大化状态，不改变尺寸（比例锁保留，退出后仍贴合视频）
-  if (win.isFullScreen() || win.isMaximized()) {
+  // 如果窗口处于全屏、最大化或最小化状态，不改变尺寸（最小化 getBounds 是占位坐标，比例锁保留，恢复后仍贴合视频）
+  if (win.isFullScreen() || win.isMaximized() || win.isMinimized()) {
     win.setAspectRatio(aspectRatio);
     return true;
   }
@@ -849,20 +934,24 @@ ipcMain.handle('resize-window-to-video', (event, payload) => {
     }
   }
 
+  userResizingWindows.delete(win);
+  const curSize = getStableWindowSize(win);
   win.setAspectRatio(lockAspect ? aspectRatio : 0); // setAspectRatio(0) 取消锁定
-  if (targetWidth !== currentBounds.width || targetHeight !== currentBounds.height) {
-    programmaticResizeTargets.set(win, { w: targetWidth, h: targetHeight }); // 只豁免本次目标尺寸触发的 resize
-    win.setSize(targetWidth, targetHeight);
-  }
+  const needResize = targetWidth !== curSize.w || targetHeight !== curSize.h;
 
   // 贴合后必须仍完整落在工作区内：窗口原本贴着屏幕右/下边缘时，放大后会被推出屏幕、画面被裁掉。
   // 这次挪动同样是程序化的，必须登记目标坐标，让 move 事件跳过保存（否则会把贴合尺寸写进记忆）。
-  // 先取整再比较：避免浮点差 <0.5 时 setPosition 坐标没变不触发 move，导致跳过目标残留。
+  // 先取整再比较：避免浮点差 <0.5 时坐标没变不触发 move，导致跳过目标残留。
   const tx = Math.round(Math.max(workArea.x, Math.min(currentBounds.x, workArea.x + workArea.width - targetWidth)));
   const ty = Math.round(Math.max(workArea.y, Math.min(currentBounds.y, workArea.y + workArea.height - targetHeight)));
-  if (tx !== currentBounds.x || ty !== currentBounds.y) {
-    programmaticMoveTargets.set(win, { x: tx, y: ty });
-    win.setPosition(tx, ty);
+  const needMove = tx !== currentBounds.x || ty !== currentBounds.y;
+  if (needResize || needMove) {
+    windowLogicalSizes.set(win, { w: targetWidth, h: targetHeight });
+    if (needResize) programmaticResizeTargets.set(win, { w: targetWidth, h: targetHeight }); // 只豁免本次目标尺寸触发的 resize
+    if (needMove) programmaticMoveTargets.set(win, { x: tx, y: ty });
+    // 合并为单次 setBounds：避免先 setSize 再 setPosition 引发额外 DPI 往返舍入与微闪；
+    // 这里不加 inProgrammaticMove，让 resize 事件正常消费掉 programmaticResizeTargets，避免残留。
+    win.setBounds({ x: tx, y: ty, width: targetWidth, height: targetHeight });
   }
   return true;
 });
@@ -895,14 +984,22 @@ ipcMain.on('window-move', (event, payload) => {
   if (!win) return;
   if (!payload || typeof payload !== 'object') return;
   const { x, y } = payload;
-  // isFinite 校验不可省：NaN 的 typeof 同样是 'number'，漏掉会把 NaN 喂给 setPosition
+  // isFinite 校验不可省：NaN 的 typeof 同样是 'number'，漏掉会把 NaN 喂给 setBounds
   if (typeof x !== 'number' || typeof y !== 'number' || !isFinite(x) || !isFinite(y)) return;
-  if (win.isFullScreen() || win.isMaximized()) return; // 全屏/最大化状态下禁止拖动窗口
+  if (win.isFullScreen() || win.isMaximized() || win.isMinimized()) return; // 全屏/最大化/最小化状态下禁止拖动窗口
 
-  const bounds = win.getBounds();
+  // 用户已转去拖动窗口主体，顺手清掉可能残留的边缘缩放标志（如 Esc 取消缩放未触发 resized）
+  userResizingWindows.delete(win);
+  const { w, h } = getStableWindowSize(win);
   const { left, top, right, bottom } = getDisplayUnion();
   // 允许跨屏自由拖动，但窗口至少保留 40px 可抓取区域在所有屏幕并集内
-  const nx = Math.min(Math.max(x, left - bounds.width + 40), right - 40);
+  const nx = Math.min(Math.max(x, left - w + 40), right - 40);
   const ny = Math.min(Math.max(y, top), bottom - 40);
-  win.setPosition(Math.round(nx), Math.round(ny));
+  // 用固定基准宽高调 setBounds，避免 setPosition 内部重读 GetSize() 引发 DPI 舍入累积变大
+  inProgrammaticMove.add(win);
+  try {
+    win.setBounds({ x: Math.round(nx), y: Math.round(ny), width: w, height: h });
+  } finally {
+    inProgrammaticMove.delete(win);
+  }
 });
