@@ -11,9 +11,9 @@
 BBPlayer/
 ├── main.js                 # Electron 主进程：多窗口工厂/状态记忆、IPC 信任面、文件对话框、目录扫描、媒体兼容层接线
 ├── preload.js              # 预加载脚本：contextBridge 暴露 electronAPI（渲染进程唯一系统入口）
-├── renderer.js             # 渲染层全部业务逻辑（约 2900 行，单文件策略，每窗口一份独立实例）
+├── renderer.js             # 渲染层全部业务逻辑（约 3000 行，单文件策略，每窗口一份独立实例）
 ├── converter.js            # 媒体兼容层：探测 + 三档转换（换容器/换音频/重编码）+ 缓存 + 并发队列（v1.8.0 新增）
-├── updater.js              # 启动时静默检查 GitHub Release，有新版本才弹窗并下载安装包（v1.10.0 新增）
+├── updater.js              # 启动时静默检查 GitHub Release，发现正式新版本弹出玻璃提示并跳转 Releases 手动更新（v1.10.0 新增，v1.11.0 重构）
 ├── index.html              # 界面结构 + 全部内联 CSS（"安静玻璃"低占用视觉 + 彩虹品牌体系 + 音乐播放效果层）
 ├── shared-video-exts.js    # 媒体扩展名单一事实来源：{ video, convertibleVideo, audio, all, nativeAll }
 ├── shared-subtitle-exts.js # 字幕扩展名单一事实来源：['srt','vtt','ass','ssa']（v1.6.1 新增）
@@ -598,42 +598,81 @@ npm run verify
 
 ---
 
-### 21. 启动更新检查与自动安装（v1.10.0 新增）
+### 21. 启动更新检查与网页手动更新（v1.10.0 新增，v1.11.0 重构）
 
-**目标**：打开软件后自动检查有没有新版本；没有更新就不打扰，有更新才弹窗由用户决定。
+**目标**：每次打开软件后在后台静默检查有没有正式新版本；没有更新就不打扰，有更新才弹出与软件风格一致的提示窗口；点击「前往更新」后直接打开默认浏览器跳转到固定 Releases 页面，由用户手动下载更新（不做后台自动下载或自动安装）。
 
 **数据来源**：GitHub Releases API（`api.github.com/repos/HaiSeaman/BBPlayer/releases/latest`）。
 仓库公开、无需 token；每次启动只请求 1 次（未认证限流 60 次/小时/IP，足够用）。
 
-**为什么不用 electron-updater**：本项目的发布物里没有 `latest.yml`，引入 electron-updater 还要改发布流程、
-增加一批运行时依赖，与"运行时零依赖"纪律冲突。`updater.js` 只用 Electron 自带的 `net.fetch`
-完成"读 Release → 比版本 → 下载 → 启动安装器"。
+**为什么不用 electron-updater / 不做后台自动下载**：本项目的发布物里没有 `latest.yml`，引入 `electron-updater` 会破坏"运行时零依赖"纪律；而早期的自动下载安装流程（v1.10.0）体量较大（175 行），且容易被杀软拦截或留下半残安装包。v1.11.0 将 `updater.js` 精简为约 100 行，零磁盘写入、零子进程拉起。
 
 **流程**（`main.js` 在 `app.whenReady` 成功后 `setTimeout(..., 8000)` 调用一次，避免和启动期抢资源；
 启动时的缓存清理也同样延后 5 秒执行）：
 
-1. 拉最新 Release 取 `tag_name`，与 `app.getVersion()` 做**数字段比较**（`1.9.10 > 1.9.9`，忽略 `v` 前缀）；
-2. 不新于当前版本 → 直接返回，**不弹任何窗**；断网/限流/解析失败同样静默（只写 console）；
-3. 有新版本 → 原生对话框「确定更新 / 取消」，取消即结束；
-4. 选安装包：便携版（存在 `PORTABLE_EXECUTABLE_FILE`）取 `BBPlayer.<ver>.exe`（兼容 `BBPlayer-v1.x.exe` 等命名），安装版取 `Setup` 包；
-   找不到对应资源就退回浏览器打开发布页；
-5. 流式下载到 `.part` 临时文件（不整包进内存），任务栏图标显示进度（120ms 节流），30 分钟超时兜底，并用 Release 里的 `size` 校验完整性后再原子改名为正式文件；
-6. 收尾：
-   - **便携版**必须 `app.relaunch({ execPath })` 再退出——直接 spawn 新 exe 会撞上本进程的单实例锁，
-     新实例秒退（症状是"更新完毫无反应"）；新版下载到旧文件旁边，旧 exe 由用户自行删除；
-   - **安装版**启动 Setup 后退出。Windows 上 `spawn` 无效 exe 会**同步抛错**，必须 try/catch；
-     启动失败要留在软件里报错，不能"退出又没装上"。
+1. 拉最新 Release 取 `tag_name`，先过滤 `draft` / `prerelease` 以及带 `-alpha/-beta/-rc` 等预发布后缀的版本（保留 `+build` 构建元数据），再与 `app.getVersion()` 做**按最长数字段比较**（如 `1.10.3.1 > 1.10.3`、`1.9.10 > 1.9.9`，忽略 `v` 前缀）；
+2. 不新于当前版本 → 直接返回，**不弹任何窗**；断网 / 超时（10s）/ 限流 / 解析失败同样静默（只写 console）；
+3. 有正式新版本 → 优先推送给主窗口；若主窗口在 8 秒内已关闭但仍有副窗口存活，则自动回退到仍开着的窗口（均无存活窗口则跳过）；若目标窗口仍在加载，等待 `did-finish-load` 后再通过 IPC `update-available` 发送 `{ current, latest }`；
+4. 渲染端（`renderer.js` + `index.html`）弹出 `#update-dialog`「安静玻璃」轻浮层（复用现有深浅双主题变量、顶部 2px 彩虹细线、**不新增第二层 `backdrop-filter`**，不打断全屏观影，支持 `Esc` 关闭并在隐藏前自动 `blur()` 内部焦点按钮）；
+5. 用户点击「前往更新」→ 调用 `window.electronAPI.openReleasesPage()` → 经主进程 `isTrustedSender` 校验后调用 `updater.openReleasesPage()` → 仅使用写死常量 `RELEASES_URL`（`https://github.com/HaiSeaman/BBPlayer/releases/latest`）经 `isSafeHttpsUrl` 校验后 `shell.openExternal` 打开默认浏览器。
 
-**边界与安全**：下载地址只来自固定仓库的 Release；文件名取 `path.basename` 防目录穿越；`downloadFile` 与
-`shell.openExternal` 均前置 `isSafeHttpsUrl` 仅接受 HTTPS 协议；
-不做数字签名校验（已知风险：仓库账号被盗时可能下发恶意安装包，靠主人保管好 GitHub 账号）。
+**边界与安全**：主进程不接收渲染端传入的任意 URL，也不直接信任接口返回的 `html_url`，彻底避免接口被篡改跳转钓鱼页；跳转协议经 `isSafeHttpsUrl` 限定仅允许 `https:`；取消/关闭弹窗无副作用。
 
-**测试**：`verify-wiring.js` 用真值表锁住版本比较与安装包选择，并静态盯住三件事——
-主进程确实调用了检查、便携版确实用 `relaunch`、下载路径确实取了 `basename`。
+**测试**：`verify-wiring.js` 第 9 节用真值表锁住 `RELEASES_URL`、`isNewer`（含 4 段修订号、预发布过滤、`+build` 元数据）、`isSafeHttpsUrl`，并静态核查主进程调用、受信任 IPC、`shell.openExternal(RELEASES_URL)`、`activePreparePath`，以及不再残留自动下载/安装/重启逻辑；`verify-renderer.js` 覆盖更新弹窗显示、跳转调用与 `Esc` 逐层关闭。
 
 ---
 
 ## 三、版本变更明细
+
+### v1.11.0——更新机制重构为网页手动更新 + 全模块审查优化与缺陷修复
+
+> 本节记录 v1.11.0 相对 v1.10.3 的实际改动。**无存储格式变化**，覆盖安装即可，设置 / 播放列表 / 观看历史全部保留。转换缓存上限维持 **20GB**。
+
+#### A. 更新检查重构（不做后台自动下载，跳转 Releases 手动更新）
+- **精简 `updater.js`（175 行 → 100 行）**：移除自动下载安装包、`fs` / `path` / `spawn` / 流管道、`.part` 临时文件、`pickAsset`、`setProgressBar` 与便携版 `app.relaunch` 等自动安装逻辑。
+- **版本比较与容错加固**：`isNewer()` 改为按最长数字段比较（正确识别 `1.10.3.1 > 1.10.3`），并过滤 `draft`、`prerelease` 及 `-alpha/-beta/-rc` 等预发布后缀（保留 `+build` 元数据）。
+- **固定安全跳转地址**：新增导出常量 `RELEASES_URL = 'https://github.com/HaiSeaman/BBPlayer/releases/latest'`，点击「前往更新」仅通过 `shell.openExternal(RELEASES_URL)` 打开，不信任网络返回的 `html_url`，也不接受渲染端传入任意 URL。
+- **存活窗口回退与加载时序保护**：主窗口在 8 秒检查前已关闭时自动回退至存活副窗口；窗口仍在加载时挂 `did-finish-load` 后再发送 `update-available`。
+- **软件内「安静玻璃」更新弹窗**（`index.html` / `renderer.js` / `preload.js` / `main.js`）：
+  - 新增 IPC 通道 `update-available`（主→渲染）与 `updater:openReleases`（渲染→主，经 `isTrustedSender` 校验），`preload.js` 对应暴露 `onUpdateAvailable` 与 `openReleasesPage`。
+  - `#update-dialog` 复用现有 `--surface-raised` / `--panel-border` / `--shadow-toast` / `--rainbow-gradient` / `--accent-gradient` 双主题变量，**不新增第二层毛玻璃**；支持 `Esc` 优先关闭、关闭前自动 `blur()` 避免 `aria-hidden` 焦点告警，并在画面点击/双击排除列表里避开 `#update-dialog`。
+
+#### B. 主进程与转换器修复
+- **过期兜底转换串台拦截**（`main.js`）：新增 `activePreparePath`（窗口 id → 当前正常加载确认的媒体绝对路径，关窗清理）。`force` 兜底请求（`'transcode'` / `'audiofix'`）到达时与当前路径比对，不一致则直接丢弃；`onProgress` 与 `media:convert-failed` 发送前再次核对，彻底阻止旧片兜底在切到新片后白跑转码、推假进度条或弹假报错。
+- **程序化挪窗取整后再比较**（`main.js`）：`resize-window-to-video` 先对目标坐标 `Math.round` 再与 `currentBounds` 比较，避免浮点差 `<0.5` 未触发 `move` 却残留 `programmaticMoveTargets`。
+- **分辨率解析正则收紧**（`converter.js`）：`parseProbe()` 将 `/(\d{2,5})x(\d{2,5})/` 收紧为 `/,\s*(\d{2,5})x(\d{2,5})(?=[\s,\[])/`，避免异常流描述标签中的 `12x34` 误判分辨率进而拉低重编码码率。
+- **stdout 缓冲上限保护**（`converter.js`）：`runFfmpegOnce()` 对 `stdoutBuf` 超过 65536 字节时截断保留末尾，防异常无换行输出撑爆内存。
+- **过时注释修正**（`shared-video-exts.js`）：内核说明从 `Electron 34 / Chromium 132` 更新为 `Electron 44`。
+
+#### C. 渲染层与界面样式优化修复
+- **音乐模式切换不再闪残留旧封面**（`renderer.js`）：`loadAndPlayVideo()` 在确认新源可用后立即调用 `exitMusicMode()`；`enterMusicMode()` 在异步 `findCover()` 前先隐藏旧封面、清空 `src` 并恢复音符占位图标。
+- **Windows 路径大小写/斜杠规范化**（`renderer.js`）：新增 `normalizePathKey()`（Windows 盘符/UNC 路径统一反斜杠与小写，保留原路径供播放与显示），同步应用于播放列表去重、`playExistingFile()`、`pendingDropSubtitles`、历史条目点击匹配与 `failedPlaylistKeys`。
+- **字幕解析容错补强**（`renderer.js`）：SRT/VTT 空行切分改为 `/\n[ \t]*\n+/`（含空格/制表符的空行不再吞掉后续字幕）；`stripAssTags()` 补齐 `\n` 软换行与 `\h` 硬空格转换。
+- **历史点击播放减少一半 DOM 重绘**（`renderer.js`）：点击历史条目时先加入 `playlist` 再调用 `togglePlaylistView()`，避免切视图与 `playPlaylistItem()` 连续两次重建整表。
+- **音量浮点精度与图标档位缓存**（`renderer.js`）：`updateVolume()` 保留两位小数消除滚轮 ±0.05 累加浮点尾巴；`setVolumeIcon()` 新增 `lastVolumeIconLevel`（声明于 `restoreSettings()` 之前防 TDZ）跳过同档重复重写 SVG `innerHTML`。
+- **`Esc` 逐层关闭与截图异常兜底**（`renderer.js`）：`Escape` 按「更新弹窗 → 弹出菜单/播放列表抽屉 → 退出全屏」逐层响应；`captureScreenshot()` 对 `ctx.drawImage` 增加 `try/catch`，异常时立即清零画布释放位图并提示「截图失败」。
+- **主题对比度、窄屏 Toast 与字体兜底**（`index.html`）：
+  - 深色 `--text-muted` 由 `#64748b` 调亮为 `#8b9bb4`（`#11141b` 上 **6.53:1**、`#08090c` 上 **7.06:1**）；
+  - 浅色 `--text-muted` 由 `#98a2b3` 加深为 `#5f6b7a`（`#eef2f7` 上 **4.83:1**、`#ffffff` 上 **5.43:1**）；
+  - `#global-toast` 新增 `max-width: calc(100% - 48px); text-align: center; overflow-wrap: anywhere;` 防止 480px 窄窗溢出截断；
+  - `font-family` 末尾补充 `"Microsoft YaHei UI", "Microsoft YaHei"`。
+
+#### D. 文档、测试与验证
+- **`verify-converter.js`**（39 项）：分辨率解析测试补充「流描述含 `12x34` 假尺寸干扰」断言。
+- **`verify-renderer.js`**（61 → **68 项**）：新增 7 项回归测试——Windows 路径大小写/斜杠规范化、字幕带空格空行与 ASS 转义、音量浮点精度与图标档位缓存、软件内更新弹窗与 `Esc` 逐层关闭、历史点击播放仅渲染 1 次、音乐模式切歌清旧封面/切视频退出、截图 `drawImage` 异常兜底；DOM 桩补齐 `setAttribute` / `getAttribute` 并暴露 `windowListeners`。
+- **`verify-wiring.js`**：第 9 节按新版更新机制重写（含 4 段版本、预发布过滤、`RELEASES_URL` 固定跳转、`activePreparePath` 与移除自动下载逻辑断言）；IPC 发送端扫描范围补入主进程模块 `updater.js`。
+- **文档同步**：更新 `README.md`、`README_CN.md` 更新功能描述与自检项数（68 项），更新本开发者文档。
+- **验证结论**：11 个核心与验证 JS 文件全部通过 `node --check`；`npm run verify` 全绿；`updater.js` 全分支与 `main.js` 过期 `force` 拦截均经无界面模拟验证通过；`index.html` CSS 花括号平衡（170/170）、非 `none` 的 `backdrop-filter` 仍仅 1 处、无重复 `id`。
+
+#### E. 审查已确认无需改动项
+- `converter.js` 中 `audiofix` 已携带 `map` 参数；自带 `vendor\ffmpeg\ffmpeg.exe` 实测 `321x241` 奇数宽高 + `libopenh264` 编码退出码为 `0`；转换缓存上限按预期保持 **20GB**。
+
+#### F. 发布物
+- 版本号同步为 `1.11.0`（`package.json` / `package-lock.json` / README 徽标）；
+- `docs/RELEASE-NOTES-1.11.0.md` 与 `docs/RELEASE-NOTES-1.11.0-EN.md` 中英文版发布说明；
+- `BBPlayer Setup 1.11.0.exe`（NSIS 安装版）与 `BBPlayer 1.11.0.exe`（便携版），由打包流程产出。
+
+---
 
 ### v1.10.3——空状态窗口控制按钮修复 + 全模块审查缺陷修复
 

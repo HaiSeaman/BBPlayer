@@ -135,6 +135,8 @@ function makeElement(tag = 'div', id = '') {
     toBlob(cb) { cb({ arrayBuffer: () => Promise.resolve(new ArrayBuffer(8)) }); },
     focus() {},
     click() { this.dispatch('click'); },
+    setAttribute(k, v) { this._attrs = this._attrs || {}; this._attrs[k] = String(v); },
+    getAttribute(k) { return (this._attrs && this._attrs[k]) || null; },
     matches(sel) { return matches(this, sel); },
     get textContent() { return this._text; },
     set textContent(v) { this._text = String(v); },
@@ -334,7 +336,9 @@ function buildEnv(opts = {}) {
     onConvertProgress: (cb) => { subscribers.convertProgress = cb; },
     onConvertFailed: (cb) => { subscribers.convertFailed = cb; },
     onWindowMinimized: (cb) => { subscribers.windowMinimized = cb; },
-    onWindowRestored: (cb) => { subscribers.windowRestored = cb; }
+    onWindowRestored: (cb) => { subscribers.windowRestored = cb; },
+    onUpdateAvailable: (cb) => { subscribers.updateAvailable = cb; },
+    openReleasesPage: () => { ipcCalls.push(['openReleasesPage']); }
   };
   const subscribers = {};
 
@@ -384,7 +388,7 @@ function buildEnv(opts = {}) {
   sandbox.electronAPI = electronAPI;
   sandbox.window.electronAPI = electronAPI;
 
-  return { sandbox, elements, byId, videoEl, ipcCalls, subscribers, timers, storage, document };
+  return { sandbox, elements, byId, videoEl, ipcCalls, subscribers, timers, storage, document, windowListeners };
 }
 
 // 执行 renderer.js 顶层脚本，返回环境
@@ -1667,6 +1671,129 @@ function settingsAndResetSanityTest() {
   await okAsync('快速连切视频：被打断的加载不得残留 loadedmetadata/error 监听器', loadListenerLeakTest);
   await okAsync('监听器单例化后续播功能不坏：有历史的视频 loadedmetadata 仍触发续播提示', resumeStillWorksTest);
   ok('续播提示：10 秒无操作自动隐藏，悬停暂停倒计时', resumeToastAutoHideTest);
+
+  // 本次全面审查新增的回归断言：路径去重 / 字幕空白行与 ASS 转义 / 音量浮点与图标缓存 / 更新弹窗 / Esc 逐层关闭 / 音乐切歌复位
+  ok('Windows 路径大小写/斜杠规范化：同一文件去重且可匹配切播', () => {
+    const env = loadRenderer();
+    callFn(env, `isVideoLoaded = true;`);
+    const added1 = callFn(env, `addFilesToPlaylist(['D:\\\\Movie\\\\a.mp4'])`);
+    const added2 = callFn(env, `addFilesToPlaylist(['d:/movie/A.mp4'])`);
+    assert.strictEqual(added1, 1);
+    assert.strictEqual(added2, 0, '大小写和斜杠不同的同一 Windows 路径必须被去重');
+    assert.strictEqual(callFn(env, `playlist[0].target`), 'D:\\Movie\\a.mp4', '原路径应保留用于播放与显示');
+    assert.strictEqual(callFn(env, `normalizePathKey('d:/Movie/A.mp4')`), callFn(env, `playlist[0].key`));
+  });
+
+  ok('字幕容错：含空格空行不吞后续字幕，ASS 软换行和硬空格正确转换', () => {
+    const env = loadRenderer();
+    callFn(env, `parseAndApplySubtitle('1\\n00:00:01,000 --> 00:00:02,000\\n第一句\\n \\t \\n2\\n00:00:03,000 --> 00:00:04,000\\n第二句')`);
+    const srt = readVar(env, 'currentSubtitleData');
+    assert.strictEqual(srt.length, 2, '带空格/制表符的空行仍应正确切分为 2 条字幕');
+    assert.strictEqual(callFn(env, `stripAssTags('{\\\\b1}你好\\\\h世界\\\\n第二行\\\\N第三行')`), '你好 世界\n第二行\n第三行');
+  });
+
+  ok('音量浮点精度与图标档位缓存：不产生小数尾巴且同档不重写 SVG', () => {
+    const env = loadRenderer();
+    const fakeIcon = callFn(env, `document.createElement('svg')`);
+    fakeIcon.id = 'icon-volume-state';
+    callFn(env, `volumeBtn`).appendChild(fakeIcon);
+    let writes = 0;
+    let curHtml = '';
+    Object.defineProperty(fakeIcon, 'innerHTML', { get: () => curHtml, set: (v) => { writes++; curHtml = v; }, configurable: true });
+    callFn(env, `lastVolumeIconLevel = -1; updateVolume(1.1 + 0.05);`);
+    assert.strictEqual(readVar(env, 'masterVolume'), 1.15, '滚轮累加音量不应残留浮点尾巴');
+    assert.strictEqual(writes, 1, '首次跨档应写一次图标');
+    callFn(env, `updateVolume(1.2); updateVolume(1.5); updateVolume(0.8);`);
+    assert.strictEqual(writes, 1, '同一高音量档位调节时不应重复重写图标 innerHTML');
+    callFn(env, `updateVolume(0.2);`);
+    assert.strictEqual(writes, 2, '跨入低音量档时应更新一次图标');
+  });
+
+  ok('软件内更新弹窗与 Esc 逐层关闭：点击前往更新跳转固定页面，Esc 按弹窗→菜单/列表→全屏顺序响应', () => {
+    const env = loadRenderer();
+    const fireEsc = () => {
+      for (const fn of (env.windowListeners.keydown || []).slice()) {
+        fn({ code: 'Escape', target: env.document.body, preventDefault() {} });
+      }
+    };
+    env.subscribers.updateAvailable({ current: '1.10.3', latest: '1.10.4' });
+    assert.strictEqual(env.byId('update-dialog').classList.contains('show'), true, '收到新版本通知应弹出浮层');
+    assert.strictEqual(env.byId('update-dialog-versions').textContent, '当前 1.10.3 → 最新 1.10.4');
+    env.byId('btn-update-go').click();
+    assert.strictEqual(env.byId('update-dialog').classList.contains('show'), false, '点击前往更新后应关闭弹窗');
+    assert.strictEqual(env.ipcCalls.filter(c => c[0] === 'openReleasesPage').length, 1, '必须请求主进程打开 Releases 页面');
+
+    // Esc 第 1 层：只关更新弹窗，不动下面打开的播放列表
+    env.byId('playlist-panel').classList.add('open');
+    env.subscribers.updateAvailable({ current: '1.10.3', latest: '1.10.5' });
+    fireEsc();
+    assert.strictEqual(env.byId('update-dialog').classList.contains('show'), false, 'Esc 应优先关闭更新弹窗');
+    assert.strictEqual(env.byId('playlist-panel').classList.contains('open'), true, '关弹窗时不应同时关掉播放列表');
+    // Esc 第 2 层：关打开的播放列表和菜单
+    env.byId('speed-menu').classList.add('show');
+    fireEsc();
+    assert.strictEqual(env.byId('playlist-panel').classList.contains('open'), false, 'Esc 应关闭打开的播放列表');
+    assert.strictEqual(env.byId('speed-menu').classList.contains('show'), false, 'Esc 应同时关闭打开的弹出菜单');
+  });
+
+  ok('历史视图点击播放：先加条目再切回列表，只渲染一次 DOM', () => {
+    const env = loadRenderer();
+    callFn(env, `
+      window.__renderCount = 0;
+      const _origRender = renderPlaylist;
+      renderPlaylist = () => { window.__renderCount++; _origRender(); };
+      playlist = [];
+      playlistView = 'history';
+      localStorage.setItem('bb_player_history', JSON.stringify({ 'D:/v/once.mp4': { t: 10, ts: 200 } }));
+      renderHistoryView();
+      playlistItemsContainer.dispatch('click', { target: playlistItemsContainer.children[0] });
+    `);
+    assert.strictEqual(env.sandbox.__renderCount, 1, `点历史条目后应只重建 1 次播放列表（实际 ${env.sandbox.__renderCount} 次）`);
+    assert.strictEqual(callFn(env, 'playlist.length'), 1);
+  });
+
+  await okAsync('音乐模式切换：loadAndPlayVideo 退出旧音乐界面且 enterMusicMode 先清旧封面', async () => {
+    let resolveCover;
+    const coverGate = new Promise((r) => { resolveCover = r; });
+    const env = loadRenderer({ prepareMedia: () => 'file:///D:/v/next.mp4' });
+    env.sandbox.electronAPI.findCover = () => coverGate;
+    await waitForExtensions(env);
+    callFn(env, `
+      isMusicMode = true;
+      musicCoverImg.style.display = 'block';
+      musicCoverImg.src = 'data:image/png;base64,OLD';
+      musicCoverFallback.style.display = 'none';
+    `);
+    const pEnter = callFn(env, `enterMusicMode('D:/m/b.mp3', 'b')`);
+    assert.strictEqual(callFn(env, `musicCoverImg.style.display`), 'none', '查新封面期间必须先隐藏旧封面');
+    assert.strictEqual(callFn(env, `musicCoverImg.src`), '', '查新封面期间必须清空旧封面地址');
+    assert.strictEqual(callFn(env, `musicCoverFallback.style.display`), 'flex', '查新封面期间应先显示占位图标');
+    resolveCover(null);
+    await pEnter;
+    await callFn(env, `loadAndPlayVideo('D:/v/next.mp4')`);
+    assert.strictEqual(readVar(env, 'isMusicMode'), false, '切换新源后应立即退出音乐模式避免旧封面残留');
+  });
+
+  ok('截图异常兜底：drawImage 抛错时清零画布并弹失败提示', () => {
+    const env = loadRenderer();
+    callFn(env, `
+      video._state.videoWidth = 640; video._state.videoHeight = 360;
+      const origCreate = document.createElement;
+      window.__shotCanvas = null;
+      document.createElement = (tag) => {
+        if (tag === 'canvas') {
+          const c = { width: 0, height: 0, getContext: () => ({ save() {}, translate() {}, rotate() {}, restore() {}, drawImage() { throw new Error('tainted'); } }) };
+          window.__shotCanvas = c;
+          return c;
+        }
+        return origCreate(tag);
+      };
+      try { captureScreenshot(); } finally { document.createElement = origCreate; }
+    `);
+    assert.strictEqual(env.sandbox.__shotCanvas.width, 0, '失败后应清零画布宽度释放内存');
+    assert.strictEqual(env.sandbox.__shotCanvas.height, 0, '失败后应清零画布高度释放内存');
+    assert.strictEqual(env.byId('global-toast').textContent, '截图失败', '失败后应明确提示而不是停在正在截图');
+  });
 
   console.log('');
   if (failures.length > 0) {

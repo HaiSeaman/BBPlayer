@@ -6,7 +6,7 @@
 ![JavaScript](https://img.shields.io/badge/JavaScript-ES6+-F7DF1E?style=for-the-badge&logo=javascript&logoColor=black)
 ![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?style=for-the-badge&logo=windows&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)
-![Version](https://img.shields.io/badge/Version-1.10.3-ff3b4e?style=for-the-badge)
+![Version](https://img.shields.io/badge/Version-1.11.0-ff3b4e?style=for-the-badge)
 
 **纯粹、轻量、高颜值的 Windows 无边框本地多媒体播放器**
 
@@ -69,11 +69,9 @@
 - **窄窗口自适应**：窗口拖窄时底部功能栏自动收紧间距与按钮尺寸；一排装不下时改为上下两排居中，
   所有按键始终留在面板内，不会被窗口边缘裁掉或错位。
 
-### 🔄 自动更新
+### 🔄 更新检查
 - **启动时静默检查新版本**（约 8 秒后、后台进行）；**没有更新就完全不打扰**，断网/超时同样静默。
-- **有更新才弹窗**，由你决定「确定更新」还是「取消」；确定后自动下载安装包并启动安装程序，
-  任务栏图标显示下载进度。
-- 安装版直接交给 Setup 覆盖安装；便携版把新版下载到软件所在文件夹并自动启动（旧文件可自行删除）。
+- **有正式新版本才弹出软件内提示窗口**（复用“安静玻璃”深浅双主题，支持 `Esc` 关闭）；点击「前往更新」会跳转至默认浏览器打开项目的 Releases 页面（`https://github.com/HaiSeaman/BBPlayer/releases/latest`）由你手动下载更新，不做后台自动下载或自动安装。
 
 ---
 
@@ -137,7 +135,7 @@ npm start
 
 ```bash
 npm install        # 安装开发依赖（仅 electron + electron-builder）
-npm run verify     # 运行四套无界面自检（扩展名 25 项 / 转换层 39 项 / 渲染层 61 项 / 接线安全）
+npm run verify     # 运行四套无界面自检（扩展名 25 项 / 转换层 39 项 / 渲染层 68 项 / 接线安全）
 npm run build      # 产出安装版 + 便携版到 release-dist/
 ```
 
@@ -155,7 +153,7 @@ BBPlayer/
 ├── preload.js              # 上下文隔离桥接（contextBridge → window.electronAPI）
 ├── renderer.js             # 渲染层全部业务：播放状态机、字幕引擎、手势、频谱、主题
 ├── converter.js            # 媒体兼容层：探测 + 三档转换 + 缓存 + 并发队列
-├── updater.js              # 启动更新检查：GitHub Release 比对 + 下载安装包 + 启动安装程序
+├── updater.js              # 启动更新检查：GitHub Release 比对 + 跳转 Releases 网页手动更新
 ├── index.html              # 单文件视图：DOM + 全部 CSS（语义变量、双主题、彩虹色标）
 ├── shared-video-exts.js    # 单一事实来源：视频/音频扩展名列表
 ├── shared-subtitle-exts.js # 单一事实来源：字幕扩展名列表

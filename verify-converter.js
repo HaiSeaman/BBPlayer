@@ -185,6 +185,14 @@ ok('探测输出解析：拿到画面分辨率（转码码率要按它算）', (
   const p = converter.parseProbe(stderr);
   assert.strictEqual(p.width, 720);
   assert.strictEqual(p.height, 576);
+  const noisy = [
+    "Input #0, mov,mp4,m4a, from 'D:\\a.mp4':",
+    '  Duration: 00:01:00.00',
+    '  Stream #0:0: Video: h264 (High) (12x34 / 0x31637661), yuv420p, 1920x1080 [SAR 1:1 DAR 16:9]'
+  ].join('\n');
+  const pn = converter.parseProbe(noisy);
+  assert.strictEqual(pn.width, 1920, '流描述标签里的假尺寸不能误导宽度');
+  assert.strictEqual(pn.height, 1080, '流描述标签里的假尺寸不能误导高度');
 });
 
 ok('软件编码码率随分辨率走（SD 老片不能被灌成 4Mbps 巨文件）', () => {

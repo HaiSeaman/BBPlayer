@@ -10,7 +10,7 @@
 // package.json 的 build.fileAssociations 为 electron-builder 独立配置，无法引用本模块，
 // 一致性由 `node verify-exts.js` 自动对账。
 const VIDEO = Object.freeze([
-  // 视频：内核真能打开的容器（实测：Electron 34 / Chromium 132）
+  // 视频：内核真能打开的容器（当前内核：Electron 44）
   'mp4', 'mkv', 'mov', 'webm', 'm4v', '3gp', 'ogv', 'f4v'
 ]);
 const CONVERTIBLE_VIDEO = Object.freeze([

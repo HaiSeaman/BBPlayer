@@ -47,7 +47,7 @@ const handled = new Set([
   ...[...mainSrc.matchAll(/ipcMain\.handle\('([^']+)'/g)].map(m => m[1]),
   ...[...mainSrc.matchAll(/ipcMain\.on\('([^']+)'/g)].map(m => m[1])
 ]);
-const sent = new Set([...mainSrc.matchAll(/webContents\.send\('([^']+)'/g)].map(m => m[1]));
+const sent = new Set([...(mainSrc + '\n' + read('updater.js')).matchAll(/webContents\.send\('([^']+)'/g)].map(m => m[1]));
 const invoked = new Set([
   ...[...preSrc.matchAll(/invoke\('([^']+)'/g)].map(m => m[1]),
   ...[...preSrc.matchAll(/ipcRenderer\.send\('([^']+)'/g)].map(m => m[1])
@@ -134,39 +134,37 @@ assert.deepStrictEqual(missingRefs, [], `index.html 引用了不存在的文件:
   assert.ok(expBlock.includes('NATIVE_EXTS'), 'NATIVE_EXTS 必须保留导出（verify-converter.js 在用）');
 }
 
-// 9) 更新检查：版本比较与安装包选择是纯函数，直接跑真值表；
-//    再静态盯住"主进程确实调用了检查"（写了模块却忘了调用 = 功能等于不存在）。
+// 9) 更新检查：只做后台静默比对并打开固定 Releases 网页手动下载（不做自动下载/安装）。
+//    验证版本比较纯函数、安全跳转边界，以及主进程/渲染端接线。
 {
   const updater = require('./updater');
+  assert.strictEqual(updater.RELEASES_URL, 'https://github.com/HaiSeaman/BBPlayer/releases/latest',
+    '跳转地址必须是主人指定的 Releases 最新版页面');
   assert.strictEqual(updater.isNewer('1.10.0', '1.9.2'), true, '1.10.0 应比 1.9.2 新');
   assert.strictEqual(updater.isNewer('1.9.10', '1.9.9'), true, '1.9.10 应比 1.9.9 新（按数字段比较）');
+  assert.strictEqual(updater.isNewer('1.10.3.1', '1.10.3'), true, '4 段修订号也应正确识别为新版本');
   assert.strictEqual(updater.isNewer('v1.9.3', '1.9.2'), true, 'v 前缀与稍高版本应判定为新');
   assert.strictEqual(updater.isNewer('1.9.2', '1.9.2'), false, '同版本必须判定为无更新（否则每次启动都弹窗）');
   assert.strictEqual(updater.isNewer('1.9.1', '1.9.2'), false, '旧版本不能判定为新');
-  const assets = [
-    { name: 'BBPlayer.9.9.9.exe', browser_download_url: 'portable' },
-    { name: 'BBPlayer.Setup.9.9.9.exe', browser_download_url: 'setup' }
-  ];
-  assert.strictEqual(updater.pickAsset(assets, true).browser_download_url, 'portable', '便携版应下载免安装包');
-  assert.strictEqual(updater.pickAsset(assets, false).browser_download_url, 'setup', '安装版应下载 Setup');
-  assert.strictEqual(updater.pickAsset([{ name: 'BBPlayer-v1.10.0.exe', browser_download_url: 'p2' }], true).browser_download_url, 'p2', '便携版应兼容连字符命名');
-  assert.strictEqual(updater.pickAsset([], true), null, '找不到安装包要返回 null（由调用方退回发布页）');
+  assert.strictEqual(updater.isNewer('1.10.5-beta', '1.10.4'), false, '预发布版本不应提醒普通用户更新');
+  assert.strictEqual(updater.isNewer('1.10.5+build.1', '1.10.4'), true, '纯构建元数据不应被误判为预发布版');
   assert.strictEqual(updater.isSafeHttpsUrl('https://github.com/a/b'), true, 'https URL 应放行');
   assert.strictEqual(updater.isSafeHttpsUrl('http://github.com/a/b'), false, 'http 非加密 URL 必须拒绝');
   assert.strictEqual(updater.isSafeHttpsUrl('javascript:alert(1)'), false, '危险伪协议必须拒绝');
   assert.strictEqual(updater.isSafeHttpsUrl(''), false, '空 URL 必须拒绝');
   assert.ok(/updater\.checkForUpdates\(mainWindow\)/.test(mainSrc),
     'main.js 启动流程必须真的调用 updater.checkForUpdates(mainWindow)');
-  // 便携版更新必须走 relaunch：直接 spawn 新 exe 会撞上本进程的单实例锁，新实例秒退（表现为“更新完没反应”）
+  assert.ok(/ipcMain\.on\('updater:openReleases'/.test(mainSrc) && /updater\.openReleasesPage\(\)/.test(mainSrc),
+    'main.js 必须通过受信任 IPC 打开固定 Releases 页面');
+  assert.ok(/activePreparePath/.test(mainSrc),
+    'main.js media:prepare 必须用 activePreparePath 挡住过期兜底 force 请求串台');
   const upSrc = read('updater.js');
-  assert.ok(/app\.relaunch\(\{\s*execPath:\s*dest/.test(upSrc),
-    '便携版更新必须用 app.relaunch({ execPath: dest })，否则新实例会被单实例锁顶掉');
-  // 安装包文件名来自网络，必须取 basename 后再拼路径（防 ../ 目录穿越）
-  assert.ok(/path\.basename\(asset\.name\)/.test(upSrc),
-    '下载路径必须对 asset.name 取 basename（防路径穿越）');
-  assert.ok(/isSafeHttpsUrl/.test(upSrc) && /\.part/.test(upSrc) && /fs\.promises\.rename/.test(upSrc),
-    'updater 必须校验 https 下载边界并使用 .part 原子改名');
-  assert.ok(!/unlinkSync/.test(upSrc), 'updater 清理残留不得使用阻塞 unlinkSync');
+  assert.ok(/shell\.openExternal\(RELEASES_URL\)/.test(upSrc),
+    'updater 必须使用写死的 RELEASES_URL 打开浏览器（不直接使用网络返回的 URL）');
+  assert.ok(!/createWriteStream|app\.relaunch|spawn\(|pickAsset/.test(upSrc),
+    'updater 不应再保留自动下载/安装/重启逻辑');
+  assert.ok(/update-available/.test(upSrc) && /onUpdateAvailable/.test(renSrc) && /openReleasesPage/.test(renSrc),
+    '主进程更新提醒与渲染端弹窗按钮必须完整接线');
 }
 
 // 10) 本次全局优化新增的关键防御、缓存与界面同步契约

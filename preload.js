@@ -85,5 +85,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // 监听窗口最小化与恢复
   onWindowMinimized: makeIdempotentSubscriber('window-minimized'),
-  onWindowRestored: makeIdempotentSubscriber('window-restored')
+  onWindowRestored: makeIdempotentSubscriber('window-restored'),
+
+  // 更新提醒：主进程后台检测到正式新版本时推送；用户点击“前往更新”时由主进程打开固定 Releases 网页
+  onUpdateAvailable: makeIdempotentSubscriber('update-available'),
+  openReleasesPage: () => ipcRenderer.send('updater:openReleases')
 });

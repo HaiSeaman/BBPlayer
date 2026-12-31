@@ -22,6 +22,7 @@ app.commandLine.appendSwitch('disable-extensions');
 let mainWindow = null; // 主窗口引用（second-instance 路由与窗口状态记忆使用）
 const playerWindows = new Set(); // 全部受信任播放器窗口（主窗口 + 新窗口弹窗），IPC 信任面
 const prepareSeq = new Map(); // 窗口 id → 最新 media:prepare 请求序号（挡住 await 期间被新选择取代的旧请求）
+const activePreparePath = new Map(); // 窗口 id → 最近一次正常加载确认的媒体绝对路径（挡住过期兜底 force 请求串台）
 const MIN_WINDOW_WIDTH = 480;
 const MIN_WINDOW_HEIGHT = 320;
 
@@ -208,6 +209,7 @@ function createPlayerWindow(options = {}) {
     playerWindows.delete(win);
     if (isMain) mainWindow = null;
     prepareSeq.delete(String(win.id));
+    activePreparePath.delete(String(win.id));
     converter.invalidate(String(win.id)); // 窗口关了，它正在跑的转换立刻停掉
   });
 
@@ -462,7 +464,15 @@ ipcMain.handle('media:prepare', async (event, filePath, force) => {
   }
   const abs = await resolveMediaPath(filePath);
   if (!abs) return '';
-  if (!tier && prepareSeq.get(key) !== mySeq) return ''; // 等待期间已有更新的选择，本次作废
+  if (!tier) {
+    if (prepareSeq.get(key) !== mySeq) return ''; // 等待期间已有更新的选择，本次作废
+    activePreparePath.set(key, abs); // 登记当前窗口正在加载的真实路径，供运行时兜底 force 请求核对
+  } else {
+    // 过期兜底请求（如片 A 的静音/黑屏检查在切到片 B 之后才到达主进程）必须丢弃，
+    // 避免借用片 B 的新代号白跑转码并向正在播 B 的窗口推送虚假进度条
+    const active = activePreparePath.get(key);
+    if (!active || active.toLowerCase() !== abs.toLowerCase()) return '';
+  }
 
   try {
     const result = await converter.prepare(abs, {
@@ -470,6 +480,8 @@ ipcMain.handle('media:prepare', async (event, filePath, force) => {
       force: tier,
       onProgress: (p) => {
         if (win.isDestroyed()) return;
+        const curActive = activePreparePath.get(key);
+        if (!curActive || curActive.toLowerCase() !== abs.toLowerCase()) return;
         win.webContents.send('media:convert-progress', {
           percent: p.percent,
           speed: p.speed,
@@ -485,6 +497,8 @@ ipcMain.handle('media:prepare', async (event, filePath, force) => {
     if (err && err.name === 'CancelledError') return '';  // 用户换片/关窗：静默
     console.warn('[BBPlayer] 媒体转换失败:', abs, err && err.message);
     if (!win.isDestroyed()) {
+      const curActive = activePreparePath.get(key);
+      if (curActive && curActive.toLowerCase() !== abs.toLowerCase()) return ''; // 过期兜底失败不打扰新片
       win.webContents.send('media:convert-failed', { path: abs, message: (err && err.message) || '转换失败' });
     }
     return '';
@@ -843,15 +857,20 @@ ipcMain.handle('resize-window-to-video', (event, payload) => {
 
   // 贴合后必须仍完整落在工作区内：窗口原本贴着屏幕右/下边缘时，放大后会被推出屏幕、画面被裁掉。
   // 这次挪动同样是程序化的，必须登记目标坐标，让 move 事件跳过保存（否则会把贴合尺寸写进记忆）。
-  const newX = Math.max(workArea.x, Math.min(currentBounds.x, workArea.x + workArea.width - targetWidth));
-  const newY = Math.max(workArea.y, Math.min(currentBounds.y, workArea.y + workArea.height - targetHeight));
-  if (newX !== currentBounds.x || newY !== currentBounds.y) {
-    const tx = Math.round(newX);
-    const ty = Math.round(newY);
+  // 先取整再比较：避免浮点差 <0.5 时 setPosition 坐标没变不触发 move，导致跳过目标残留。
+  const tx = Math.round(Math.max(workArea.x, Math.min(currentBounds.x, workArea.x + workArea.width - targetWidth)));
+  const ty = Math.round(Math.max(workArea.y, Math.min(currentBounds.y, workArea.y + workArea.height - targetHeight)));
+  if (tx !== currentBounds.x || ty !== currentBounds.y) {
     programmaticMoveTargets.set(win, { x: tx, y: ty });
     win.setPosition(tx, ty);
   }
   return true;
+});
+
+// 打开固定 Releases 下载页面（不接受渲染端传入任意 URL，防止被跳转至外部钓鱼页）
+ipcMain.on('updater:openReleases', (event) => {
+  if (!isTrustedSender(event)) return;
+  updater.openReleasesPage();
 });
 
 // 缓存全部显示器工作区并集，避免 window-move 拖拽高频期每帧枚举屏幕

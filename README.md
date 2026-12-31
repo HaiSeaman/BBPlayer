@@ -6,7 +6,7 @@
 ![JavaScript](https://img.shields.io/badge/JavaScript-ES6+-F7DF1E?style=for-the-badge&logo=javascript&logoColor=black)
 ![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?style=for-the-badge&logo=windows&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)
-![Version](https://img.shields.io/badge/Version-1.10.3-ff3b4e?style=for-the-badge)
+![Version](https://img.shields.io/badge/Version-1.11.0-ff3b4e?style=for-the-badge)
 
 **A pure, lightweight, high-polish borderless media player for Windows**
 
@@ -68,10 +68,9 @@ When an audio file is loaded, the player transforms into a music screen:
 - File associations for 25 media formats (11 of them auto-converted by the built-in converter), single-instance lock, window size/position memory (including maximized state).
 - **Narrow-window aware**: as the window narrows, the bottom dock tightens its spacing and button sizes; when one row no longer fits it becomes two centered rows, so every control stays inside the panel instead of being clipped or misplaced.
 
-### 🔄 Auto-update
+### 🔄 Update Check
 - **Silent version check on startup** (about 8 seconds in, in the background); when there is **no update you are not disturbed at all**, and network errors time out silently too.
-- **Only a real update opens a dialog**, where you choose "Update" or "Cancel". Confirming downloads the installer automatically and launches it, with progress shown on the taskbar icon.
-- The installer build hands off to the Setup package; the portable build saves the new version next to the app and relaunches it (the old file can be deleted manually).
+- **Only a real newer release opens an in-app prompt**, matching the player's Quiet Glass theme (dark/light aware, dismissible with `Esc`). Choosing **"前往更新"** opens the fixed GitHub Releases page (`https://github.com/HaiSeaman/BBPlayer/releases/latest`) in your default browser so you download and update manually (no background auto-download or auto-install).
 
 ---
 
@@ -133,7 +132,7 @@ npm start
 
 ```bash
 npm install        # install dev dependencies (electron + electron-builder only)
-npm run verify     # run 4 headless checks (25 extensions / 39 converter / 61 renderer / wiring & security)
+npm run verify     # run 4 headless checks (25 extensions / 39 converter / 68 renderer / wiring & security)
 npm run build      # produce installer + portable exe into release-dist/
 ```
 
@@ -151,7 +150,7 @@ BBPlayer/
 ├── preload.js              # Context-isolated bridge (contextBridge → window.electronAPI)
 ├── renderer.js             # All UI logic: playback state machine, subtitles, gestures, spectrum, themes
 ├── converter.js            # Media compatibility layer: probe + three tiers + cache + concurrency queue
-├── updater.js              # Startup update check: GitHub Release compare + download + launch installer
+├── updater.js              # Startup update check: GitHub Release compare + open Releases page in browser
 ├── index.html              # Single-file view: DOM + all CSS (semantic variables, dual themes, rainbow tokens)
 ├── shared-video-exts.js    # Single source of truth: video/audio extension lists
 ├── shared-subtitle-exts.js # Single source of truth: subtitle extension list

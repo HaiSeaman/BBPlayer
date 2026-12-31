@@ -70,7 +70,8 @@ function parseProbe(text) {
   const realVideo = videoStreams.find((m) => !/attached pic/i.test(m[0]));
   const audio = /Stream #\d+:\d+.*?: Audio: ([A-Za-z0-9_]+)/.exec(text);
   const dur = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(text);
-  const dim = realVideo ? /(\d{2,5})x(\d{2,5})/.exec(realVideo[0]) : null;
+  // 只匹配逗号后紧跟的标准分辨率位置，避免被异常编码标签里的 12x34 等数字干扰导致码率算错
+  const dim = realVideo ? /,\s*(\d{2,5})x(\d{2,5})(?=[\s,\[])/.exec(realVideo[0]) : null;
   return {
     container: head[1].trim(),
     video: realVideo ? realVideo[1] : null,
@@ -441,6 +442,7 @@ function runFfmpegOnce(args, key, durationSec, onProgress, tier) {
     child.stdout.on('data', (d) => {
       lastActivity = Date.now();
       stdoutBuf += d.toString();
+      if (stdoutBuf.length > 65536) stdoutBuf = stdoutBuf.slice(-65536); // 防异常无换行输出撑爆内存
       const lines = stdoutBuf.split(/\r?\n/);
       stdoutBuf = lines.pop();
       for (const line of lines) {

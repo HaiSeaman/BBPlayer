@@ -40,7 +40,7 @@
       --cover-ring: rgba(255, 255, 255, 0.07);
       --text-primary: #f8fafc;
       --text-secondary: #94a3b8;
-      --text-muted: #64748b;
+      --text-muted: #8b9bb4;
       /* —— 外观主题高级变量（深色为默认值，data-theme="light" 时整体覆盖为浅色系） —— */
       --titlebar-shadow: 0 1px 6px rgba(0, 0, 0, 0.8), 0 1px 2px rgba(0, 0, 0, 0.6);
       --ghost-bg: rgba(255, 255, 255, 0.06);
@@ -91,7 +91,7 @@
       --cover-ring: rgba(20, 45, 80, 0.12);
       --text-primary: #101828;
       --text-secondary: #475467;
-      --text-muted: #98a2b3;
+      --text-muted: #5f6b7a;
       --titlebar-shadow: 0 1px 6px rgba(255, 255, 255, 0.78), 0 1px 2px rgba(255, 255, 255, 0.6);
       --ghost-bg: rgba(255, 255, 255, 0.8);
       --ghost-hover: rgba(20, 45, 80, 0.1);
@@ -149,7 +149,7 @@
       height: 100%;
       overflow: hidden;
       background-color: var(--bg-obsidian);
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", Roboto, sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", Roboto, "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
       color: var(--text-primary);
     }
 
@@ -181,12 +181,15 @@
       top: 54px;
       left: 50%;
       transform: translateX(-50%);
+      max-width: calc(100% - 48px);
       background: var(--surface-raised);
       color: var(--text-primary);
       padding: 8px 20px;
       border-radius: var(--r-full);
       font-size: 13px;
       font-weight: 500;
+      text-align: center;
+      overflow-wrap: anywhere;
       z-index: 40;
       border: 1px solid var(--panel-border);
       box-shadow: var(--shadow-toast);
@@ -195,9 +198,108 @@
       transition: opacity 0.25s cubic-bezier(0.16, 1, 0.3, 1), transform 0.25s cubic-bezier(0.16, 1, 0.3, 1);
     }
 
+    /* 顶部消息 Toast */
     #global-toast.show {
       opacity: 1;
       transform: translateX(-50%) translateY(4px);
+    }
+
+    /* 软件内更新提示浮层：安静玻璃风格，不另开第二层 backdrop-filter，不打断全屏观影 */
+    #update-dialog {
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      transform: translate(-50%, -50%) scale(0.96);
+      width: min(360px, calc(100% - 40px));
+      background: var(--surface-raised);
+      border: 1px solid var(--panel-border);
+      border-radius: var(--r-md);
+      box-shadow: var(--shadow-toast);
+      overflow: hidden;
+      z-index: 45;
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
+      transition: opacity 0.2s cubic-bezier(0.16, 1, 0.3, 1), transform 0.2s cubic-bezier(0.16, 1, 0.3, 1), visibility 0s linear 0.2s;
+      -webkit-app-region: no-drag;
+    }
+
+    #update-dialog.show {
+      opacity: 1;
+      visibility: visible;
+      pointer-events: auto;
+      transform: translate(-50%, -50%) scale(1);
+      transition: opacity 0.2s cubic-bezier(0.16, 1, 0.3, 1), transform 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+
+    #update-dialog::before {
+      content: '';
+      display: block;
+      height: 2px;
+      background: var(--rainbow-gradient);
+    }
+
+    .update-dialog-body {
+      padding: 20px 22px 18px;
+      text-align: left;
+    }
+
+    .update-dialog-title {
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--text-primary);
+      margin-bottom: 10px;
+    }
+
+    .update-dialog-versions {
+      font-size: 13px;
+      color: var(--text-primary);
+      font-family: SFMono-Regular, Consolas, "Liberation Mono", Menlo, monospace;
+      margin-bottom: 6px;
+    }
+
+    .update-dialog-desc {
+      font-size: 13px;
+      line-height: 1.5;
+      color: var(--text-secondary);
+      margin-bottom: 18px;
+    }
+
+    .update-dialog-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 10px;
+    }
+
+    .update-dialog-actions button {
+      padding: 7px 16px;
+      border-radius: var(--r-sm);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
+    }
+
+    .update-btn-later {
+      background: transparent;
+      color: var(--text-secondary);
+      border: 1px solid var(--panel-border);
+    }
+
+    .update-btn-later:hover {
+      background: var(--ctrl-hover-bg);
+      color: var(--text-primary);
+    }
+
+    .update-btn-go {
+      background: var(--accent-gradient);
+      color: #040810;
+      border: none;
+      font-weight: 600;
+    }
+
+    .update-btn-go:hover {
+      transform: translateY(-1px);
     }
 
     /* 视频播放核心 - 支持比例拉伸与无边框贴合 */
@@ -1416,6 +1518,19 @@
 
     <!-- 顶部消息 Toast -->
     <div id="global-toast"></div>
+
+    <!-- 新版本提示浮层（点击前往更新后打开浏览器 Releases 页面手动下载） -->
+    <div id="update-dialog" role="dialog" aria-labelledby="update-dialog-title" aria-hidden="true">
+      <div class="update-dialog-body">
+        <div class="update-dialog-title" id="update-dialog-title">发现新版本</div>
+        <div class="update-dialog-versions" id="update-dialog-versions">当前 0.0.0 → 最新 0.0.0</div>
+        <div class="update-dialog-desc">点击前往项目网页手动下载更新。</div>
+        <div class="update-dialog-actions">
+          <button type="button" class="update-btn-later" id="btn-update-later">稍后提醒</button>
+          <button type="button" class="update-btn-go" id="btn-update-go">前往更新</button>
+        </div>
+      </div>
+    </div>
 
     <!-- 悬浮胶囊控制面板 (Floating Glass Dock) -->
     <div id="controls-overlay">

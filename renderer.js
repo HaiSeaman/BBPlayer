@@ -85,6 +85,48 @@ const resumeTimeText = document.getElementById('resume-time-str');
 const resumeBtn = document.getElementById('btn-do-resume');
 const closeToastBtn = document.getElementById('btn-dismiss-resume');
 const toastNotice = document.getElementById('global-toast');
+const updateDialog = document.getElementById('update-dialog');
+const updateDialogVersions = document.getElementById('update-dialog-versions');
+const btnUpdateLater = document.getElementById('btn-update-later');
+const btnUpdateGo = document.getElementById('btn-update-go');
+
+function hideUpdateDialog() {
+  if (!updateDialog) return;
+  if (document.activeElement && updateDialog.contains(document.activeElement) && typeof document.activeElement.blur === 'function') {
+    document.activeElement.blur();
+  }
+  updateDialog.classList.remove('show');
+  updateDialog.setAttribute('aria-hidden', 'true');
+}
+
+function showUpdateDialog(info) {
+  if (!updateDialog || !info || !info.latest) return;
+  if (updateDialogVersions) {
+    const cur = info.current ? `当前 ${info.current}` : '当前版本';
+    updateDialogVersions.textContent = `${cur} → 最新 ${info.latest}`;
+  }
+  updateDialog.classList.add('show');
+  updateDialog.setAttribute('aria-hidden', 'false');
+}
+
+window.electronAPI.onUpdateAvailable((info) => {
+  showUpdateDialog(info);
+});
+
+if (btnUpdateLater) {
+  btnUpdateLater.addEventListener('click', (e) => {
+    e.stopPropagation();
+    hideUpdateDialog();
+  });
+}
+
+if (btnUpdateGo) {
+  btnUpdateGo.addEventListener('click', (e) => {
+    e.stopPropagation();
+    hideUpdateDialog();
+    window.electronAPI.openReleasesPage();
+  });
+}
 
 // 控件按钮
 const playPauseBtn = document.getElementById('btn-play');
@@ -194,6 +236,12 @@ function baseNameOf(p) {
 }
 function stemOf(p) {
   return baseNameOf(p).replace(/\.[^.]+$/, '');
+}
+
+// 统一比对键：Windows 盘符/UNC 路径忽略大小写并统一为反斜杠，保留原路径供播放与显示
+function normalizePathKey(p) {
+  const s = String(p || '');
+  return /^([a-zA-Z]:[\\/]|[\\/]{2})/.test(s) ? s.replace(/\//g, '\\').toLowerCase() : s;
 }
 
 // 判断是否为音频扩展名（用于跳字幕查找等同步分支）
@@ -399,7 +447,12 @@ async function enterMusicMode(filePath, displayName) {
   if (screenshotBtn) screenshotBtn.style.display = 'none';
   if (subtitleMenu) subtitleMenu.classList.remove('show');
 
-  // 封面：异步查找，令牌防串台（快速切歌时旧封面不覆盖新歌）
+  // 封面：异步查找前先重置为默认图标，防止切歌期间闪烁上一首旧封面；令牌防串台
+  if (musicCoverImg) {
+    musicCoverImg.style.display = 'none';
+    musicCoverImg.src = '';
+  }
+  if (musicCoverFallback) musicCoverFallback.style.display = 'flex';
   const token = ++musicCoverToken;
   let coverUrl = null;
   if (filePath) {
@@ -632,6 +685,8 @@ window.addEventListener('beforeunload', () => {
 // （音量、字幕字号、倍速按钮文案、菜单选中态）静默失效——用户设的音量每次重启都退回 100%。
 const SUN_ICON = '<circle cx="12" cy="12" r="4.5"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.77 1.77M17.33 17.33l1.77 1.77M4.9 19.1l1.77-1.77M17.33 6.67l1.77-1.77"/>';
 const MOON_ICON = '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>';
+// 音量图标档位缓存也必须在 restoreSettings 之前声明（避免 TDZ 触发 ReferenceError 中断设置恢复）
+let lastVolumeIconLevel = -1;
 
 (function restoreSettings() {
   try {
@@ -826,6 +881,9 @@ async function loadAndPlayVideo(filePathOrFile) {
 
   // 字幕状态重置完成后，若本次加载的正是随拖字幕配套的视频，立即应用登记的字幕
   tryApplyPendingDropSubtitle();
+
+  // 确定已切换到新源后立即退出上一首的音乐界面，避免加载元数据期间残留旧封面和歌名
+  exitMusicMode();
 
   video.src = targetSrc;
 
@@ -1068,9 +1126,10 @@ let manualSubtitleFor = null;
 // 尝试应用登记中的字幕：仅当字幕文本已解码且当前播放的正是配套视频时生效
 function tryApplyPendingDropSubtitle() {
   if (!currentFilePath) return;
-  const text = pendingDropSubtitles.get(currentFilePath);
+  const key = normalizePathKey(currentFilePath);
+  const text = pendingDropSubtitles.get(key);
   if (!text) return;
-  pendingDropSubtitles.delete(currentFilePath);
+  pendingDropSubtitles.delete(key);
   manualSubtitleFor = currentFilePath; // 手动拖入优先：此后同名自动加载一律跳过
   parseAndApplySubtitle(text);
   showToast('已加载拖入的字幕');
@@ -1091,7 +1150,7 @@ function loadDraggedSubtitle(file, forVideoKey) {
       if (forVideoKey) {
         // 与视频混拖：登记后由 tryApplyPendingDropSubtitle 择机应用。
         // 每条视频各登记一条：连续混拖多组「视频+字幕」时，先前的字幕不会被后来的覆盖
-        if (text) pendingDropSubtitles.set(forVideoKey, text);
+        if (text) pendingDropSubtitles.set(normalizePathKey(forVideoKey), text);
         else showToast('读取字幕文件失败');
         tryApplyPendingDropSubtitle();
       } else if (startVideoPath === currentFilePath) {
@@ -1174,10 +1233,10 @@ function addFilesToPlaylist(fileList) {
     let target = fileOrPath;
     if (typeof fileOrPath === 'string') {
       name = baseNameOf(fileOrPath);
-      key = fileOrPath; // 用完整路径去重，同名不同路径不再误判
+      key = normalizePathKey(fileOrPath); // Windows 路径统一大小写与斜杠去重
     } else if (fileOrPath instanceof File) {
       name = fileOrPath.name;
-      key = window.electronAPI.getFilePath(fileOrPath) || name;
+      key = normalizePathKey(window.electronAPI.getFilePath(fileOrPath) || name);
     }
     if (!key) return;
     // 防止重复添加（按唯一 key；同一批次内的重复也拦截）
@@ -1205,7 +1264,8 @@ function addFilesToPlaylist(fileList) {
 // 去重命中（文件已在列表中）时，把该条目切为当前播放项。
 // 供"双击关联文件 / 通过对话框选择文件打开"这类明确的打开意图使用：用户点了必须有反应。
 function playExistingFile(key) {
-  const index = playlist.findIndex(item => item.key === key);
+  const norm = normalizePathKey(key);
+  const index = playlist.findIndex(item => item.key === norm);
   if (index >= 0) playPlaylistItem(index);
 }
 
@@ -1308,11 +1368,15 @@ if (playlistItemsContainer) {
         if (playlistCountEl) playlistCountEl.textContent = `${remain} 条历史`;
         if (remain === 0) playlistItemsContainer.innerHTML = `<div class="playlist-empty">暂无观看历史</div>`;
       } else {
-        togglePlaylistView();
-        if (!playlist.some(item => item.key === filePath)) {
-          playlist.push({ target: filePath, name: baseNameOf(filePath), key: filePath });
+        // 先补条目再切回列表视图，避免 togglePlaylistView 与 playPlaylistItem 连续重建两次整表 DOM
+        const histKey = normalizePathKey(filePath);
+        let idx = playlist.findIndex(item => item.key === histKey);
+        if (idx < 0) {
+          playlist.push({ target: filePath, name: baseNameOf(filePath), key: histKey });
+          idx = playlist.length - 1;
         }
-        playPlaylistItem(playlist.findIndex(item => item.key === filePath));
+        togglePlaylistView();
+        playPlaylistItem(idx);
       }
       return;
     }
@@ -1927,7 +1991,7 @@ function scheduleAudioCheck() {
 video.addEventListener('loadedmetadata', () => {
   // 只解除"当前文件"的失败标记。若像以前那样 clear() 整个集合，两个"能读出时长、中途解码报错"的
   // 坏文件会互相把对方的标记清掉，"全部失败过才停止"的熔断永远达不到 → 每 1.5 秒来回切换停不下来。
-  failedPlaylistKeys.delete(currentFilePath);
+  failedPlaylistKeys.delete(normalizePathKey(currentFilePath));
   // 换源后 Chromium 会将倍速重置为 1.0，元数据就绪时重新应用用户设置
   video.playbackRate = currentSpeed;
   if (progressContainer) progressContainer.style.setProperty('--progress', '0%');
@@ -2012,7 +2076,7 @@ video.addEventListener('error', () => {
   // 若在播放列表中播放失败，延迟 1.5 秒自动跳到下一个"没失败过"的媒体；
   // 全部条目都失败过才停止（用集合记录而非计数，列表中途增删也不会误判）
   if (playlist.length > 0 && currentPlaylistIndex >= 0 && currentPlaylistIndex < playlist.length && playMode !== 'single-loop') {
-    failedPlaylistKeys.add(currentFilePath);
+    failedPlaylistKeys.add(normalizePathKey(currentFilePath));
     if (playlist.every(item => failedPlaylistKeys.has(item.key))) {
       showToast('播放列表中的媒体均无法播放，已停止');
       return;
@@ -2103,12 +2167,15 @@ if (progressContainer) {
 // === 音量调节与全局滚轮调音 ===
 function setVolumeIcon(vol) {
   if (!volumeBtn) return;
+  const level = vol === 0 ? 0 : (vol < 0.5 ? 1 : 2);
+  if (level === lastVolumeIconLevel) return; // 档位未变跳过 SVG innerHTML 重写
+  lastVolumeIconLevel = level;
   const iconSvg = volumeBtn.querySelector('#icon-volume-state');
   if (iconSvg) {
-    if (vol === 0) {
+    if (level === 0) {
       // 静音
       iconSvg.innerHTML = `<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/>`;
-    } else if (vol < 0.5) {
+    } else if (level === 1) {
       // 低音量
       iconSvg.innerHTML = `<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>`;
     } else {
@@ -2120,8 +2187,8 @@ function setVolumeIcon(vol) {
 
 function updateVolume(val, deferSave = false) {
   // 支持 0~2（0%~200%）：0~1 原生音量区，1~2 由增益放大器扩展；
-  // 钳制统一由 applyMasterVolume 负责（它本身就是唯一的音量应用出口）
-  masterVolume = parseFloat(val) || 0;
+  // 保留两位小数消除滚轮 ±0.05 累加产生的浮点尾巴；钳制统一由 applyMasterVolume 负责
+  masterVolume = Math.round((parseFloat(val) || 0) * 100) / 100;
   ensureAudioPipeline(); // 首次调音量时惰性建立（启动阶段不创建 AudioContext）
   applyMasterVolume();
   if (video.paused) scheduleAudioSuspend(); // 暂停态调音量不唤醒音频线程；若刚建管线则 8 秒后休眠
@@ -2256,7 +2323,7 @@ requestAnimationFrame(() => {
 
 // === 外挂字幕解析渲染引擎 (.srt / .vtt / .ass 基础支持) ===
 function stripAssTags(text) {
-  return text.replace(/\{[^}]*\}/g, '').replace(/\\N/g, '\n').trim();
+  return text.replace(/\{[^}]*\}/g, '').replace(/\\N/g, '\n').replace(/\\n/g, '\n').replace(/\\h/g, ' ').trim();
 }
 
 // 剥离 SRT/VTT 内联标签（<i> <b> <font ...> <c.xxx> <v 名字> 等），
@@ -2294,7 +2361,7 @@ function parseAndApplySubtitle(text) {
     });
   } else {
     // SRT / VTT（时间轴均含 -->）
-    const blocks = normalized.split(/\n\n+/);
+    const blocks = normalized.split(/\n[ \t]*\n+/);
     blocks.forEach(block => {
       const lines = block.trim().split('\n');
       let timeLine = '';
@@ -2608,7 +2675,15 @@ function captureScreenshot() {
     ctx.translate(0, canvas.height);
     ctx.rotate(-Math.PI / 2);
   }
-  ctx.drawImage(video, 0, 0, vw, vh);
+  try {
+    ctx.drawImage(video, 0, 0, vw, vh);
+  } catch (err) {
+    ctx.restore();
+    canvas.width = canvas.height = 0;
+    console.warn('截图绘制失败:', err);
+    showToast('截图失败');
+    return;
+  }
   ctx.restore();
 
   const defaultName = `Screenshot_${Date.now()}.png`;
@@ -2672,7 +2747,8 @@ if (videoContainer) {
     // 控制条/标题栏/播放列表面板/续播提示/空状态都是交互区，双点击中它们不应触发全屏
     if (e.target.closest('#controls-overlay') || e.target.closest('#titlebar') ||
         e.target.closest('#playlist-panel') || e.target.closest('#resume-toast') ||
-        e.target.closest('#empty-state') || e.target.closest('#global-toast')) return;
+        e.target.closest('#empty-state') || e.target.closest('#global-toast') ||
+        e.target.closest('#update-dialog')) return;
     // 取消待触发的单击播放，避免双击时播放状态被翻转
     clearPendingVideoClick();
     toggleFullscreen();
@@ -2727,12 +2803,25 @@ window.addEventListener('keydown', (e) => {
       e.preventDefault();
       toggleFullscreen();
       break;
-    case 'Escape':
+    case 'Escape': {
+      // 逐层关闭：先关更新弹窗，再关打开的菜单/播放列表抽屉，最后退出全屏
+      if (updateDialog && updateDialog.classList.contains('show')) {
+        hideUpdateDialog();
+        break;
+      }
+      const anyMenuOpen = [speedMenu, subtitleMenu, aspectMenu, playModeMenu].some(m => m && m.classList.contains('show'));
+      const panelOpen = playlistPanel && playlistPanel.classList.contains('open');
+      if (anyMenuOpen || panelOpen) {
+        closeAllMenus();
+        if (playlistPanel) playlistPanel.classList.remove('open');
+        break;
+      }
       // 全屏状态下按 Esc 退出全屏
       window.electronAPI.isFullScreen().then(isFs => {
         if (isFs) window.electronAPI.fullscreenWindow();
       }).catch(() => {});
       break;
+    }
     case 'KeyM':
       e.preventDefault();
       if (volumeBtn) volumeBtn.click();
@@ -2911,7 +3000,8 @@ if (videoContainer) {
   videoContainer.addEventListener('click', (e) => {
     if (e.target.closest('#controls-overlay') || e.target.closest('#titlebar') ||
         e.target.closest('#playlist-panel') || e.target.closest('#resume-toast') ||
-        e.target.closest('#empty-state') || e.target.closest('#global-toast')) return;
+        e.target.closest('#empty-state') || e.target.closest('#global-toast') ||
+        e.target.closest('#update-dialog')) return;
     showTitleBar();
   });
 }
